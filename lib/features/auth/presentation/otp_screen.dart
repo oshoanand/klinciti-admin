@@ -2,13 +2,13 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../providers/auth_provider.dart';
-import '../../../core/router/route_names.dart';
 import '../../../core/network/api_exceptions.dart';
+import '../../../core/router/route_names.dart';
+import '../providers/auth_provider.dart';
 
 class OtpScreen extends ConsumerStatefulWidget {
   final String identifier;
@@ -17,7 +17,7 @@ class OtpScreen extends ConsumerStatefulWidget {
   const OtpScreen({
     super.key,
     required this.identifier,
-    this.contextType = OtpContext.auth, // Default to auth/login verification
+    this.contextType = OtpContext.auth,
   });
 
   @override
@@ -27,6 +27,7 @@ class OtpScreen extends ConsumerStatefulWidget {
 class _OtpScreenState extends ConsumerState<OtpScreen> {
   final _codeController = TextEditingController();
   bool _isLoading = false;
+  bool _isResending = false;
 
   int _secondsRemaining = 50;
   Timer? _timer;
@@ -35,23 +36,28 @@ class _OtpScreenState extends ConsumerState<OtpScreen> {
   @override
   void initState() {
     super.initState();
-    _startResendTimer();
+    _startResendTimer(50);
   }
 
-  void _startResendTimer() {
+  void _startResendTimer(int seconds) {
+    _timer?.cancel();
     setState(() {
-      _secondsRemaining = 50;
+      _secondsRemaining = seconds > 0 ? seconds : 50;
       _canResend = false;
     });
 
-    _timer?.cancel();
     _timer = Timer.periodic(const Duration(seconds: 1), (timer) {
-      if (_secondsRemaining > 0) {
+      if (!mounted) {
+        timer.cancel();
+        return;
+      }
+      if (_secondsRemaining > 1) {
         setState(() => _secondsRemaining--);
       } else {
+        timer.cancel();
         setState(() {
+          _secondsRemaining = 0;
           _canResend = true;
-          timer.cancel();
         });
       }
     });
@@ -65,76 +71,79 @@ class _OtpScreenState extends ConsumerState<OtpScreen> {
   }
 
   Future<void> _verify() async {
-    if (_codeController.text.length < 6) return;
+    final code = _codeController.text.trim();
+    if (_isLoading || code.length < 6) return;
 
+    FocusScope.of(context).unfocus();
     setState(() => _isLoading = true);
 
     try {
       final authController = ref.read(authControllerProvider);
-
-      // Calls Fastify /verify-otp endpoint matching your backend logic
       final success = await authController.verifyOtp(
         widget.identifier,
-        _codeController.text.trim(),
+        code,
         widget.contextType,
       );
 
-      if (mounted) {
-        setState(() => _isLoading = false);
-        if (success) {
-          if (widget.contextType == OtpContext.reset) {
-            // Navigate to Reset Password screen if context is password recovery
-            context.push(
-              '/reset-password?identifier=${widget.identifier}&otp=${_codeController.text.trim()}',
-            );
-          } else {
-            // Auth / Register success: Session saved in controller, route straight to Home
-            context.go(AppRoutes.home);
-          }
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+
+      if (success) {
+        if (widget.contextType == OtpContext.reset) {
+          final resetUri = Uri(
+            path: '/reset-password',
+            queryParameters: {'identifier': widget.identifier, 'otp': code},
+          );
+          context.push(resetUri.toString());
+        } else {
+          context.go(AppRoutes.home);
         }
       }
     } catch (e) {
-      if (mounted) {
-        setState(() => _isLoading = false);
-        final errorMessage = e is ApiException
-            ? e.message
-            : 'Неверный или просроченный код';
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(errorMessage),
-            backgroundColor: Colors.red.shade800,
-          ),
-        );
-      }
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      final errorMessage = e is ApiException
+          ? e.message
+          : 'Неверный или просроченный код';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(errorMessage),
+          backgroundColor: Colors.red.shade800,
+        ),
+      );
     }
   }
 
   Future<void> _resendCode() async {
-    if (!_canResend) return;
+    if (!_canResend || _isResending) return;
 
+    setState(() => _isResending = true);
     try {
-      // Trigger forgotPassword / resend flow on backend
-      await ref.read(authControllerProvider).forgotPassword(widget.identifier);
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Новый код отправлен'),
-            backgroundColor: Color(0xFF0F172A),
-          ),
-        );
-      }
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Ошибка отправки кода'),
-            backgroundColor: Colors.red,
-          ),
-        );
-      }
-    }
+      final dispatch = await ref
+          .read(authControllerProvider)
+          .resendOtp(widget.identifier, widget.contextType);
 
-    _startResendTimer();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(dispatch.message),
+          backgroundColor: const Color(0xFF0F172A),
+        ),
+      );
+      _startResendTimer(dispatch.cooldownSeconds);
+    } catch (e) {
+      if (!mounted) return;
+      final retryAfter = e is ApiException ? e.retryAfter : null;
+      final msg = e is ApiException ? e.message : 'Ошибка отправки кода';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(msg), backgroundColor: Colors.red.shade800),
+      );
+      if (retryAfter != null && retryAfter > 0) {
+        _startResendTimer(retryAfter);
+      }
+    } finally {
+      if (mounted) setState(() => _isResending = false);
+    }
   }
 
   @override
@@ -157,13 +166,20 @@ class _OtpScreenState extends ConsumerState<OtpScreen> {
                 LucideIcons.arrow_left,
                 color: Color(0xFF0F172A),
               ),
-              onPressed: () => context.pop(),
+              onPressed: () {
+                if (context.canPop()) {
+                  context.pop();
+                } else {
+                  context.go(AppRoutes.login);
+                }
+              },
             ),
           ),
         ),
         body: SafeArea(
           child: Center(
             child: SingleChildScrollView(
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
               padding: const EdgeInsets.symmetric(
                 horizontal: 24.0,
                 vertical: 16.0,
@@ -181,7 +197,8 @@ class _OtpScreenState extends ConsumerState<OtpScreen> {
                         borderRadius: BorderRadius.circular(24),
                         boxShadow: [
                           BoxShadow(
-                            color: const Color(0xFF0F172A).withOpacity(0.2),
+                            color: const Color(0xFF0F172A)
+                                .withValues(alpha: 0.2),
                             blurRadius: 16,
                             offset: const Offset(0, 8),
                           ),
@@ -217,10 +234,11 @@ class _OtpScreenState extends ConsumerState<OtpScreen> {
                   ),
                   const SizedBox(height: 40),
 
-                  // 6-Digit Code TextField
                   TextField(
                     controller: _codeController,
                     keyboardType: TextInputType.number,
+                    inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                    autofillHints: const [AutofillHints.oneTimeCode],
                     maxLength: 6,
                     textAlign: TextAlign.center,
                     style: const TextStyle(
@@ -254,14 +272,13 @@ class _OtpScreenState extends ConsumerState<OtpScreen> {
                       ),
                     ),
                     onChanged: (val) {
-                      if (val.length == 6) {
+                      if (val.length == 6 && !_isLoading) {
                         _verify();
                       }
                     },
                   ),
                   const SizedBox(height: 24),
 
-                  // Verify Button
                   SizedBox(
                     height: 56,
                     child: ElevatedButton(
@@ -294,14 +311,15 @@ class _OtpScreenState extends ConsumerState<OtpScreen> {
                   ),
                   const SizedBox(height: 24),
 
-                  // Resend Timer Row
                   Center(
                     child: _canResend
                         ? TextButton(
-                            onPressed: _resendCode,
-                            child: const Text(
-                              'Отправить код повторно',
-                              style: TextStyle(
+                            onPressed: _isResending ? null : _resendCode,
+                            child: Text(
+                              _isResending
+                                  ? 'Отправляем...'
+                                  : 'Отправить код повторно',
+                              style: const TextStyle(
                                 color: Color(0xFF0F172A),
                                 fontWeight: FontWeight.bold,
                               ),

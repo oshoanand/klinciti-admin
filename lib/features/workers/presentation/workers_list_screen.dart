@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../../core/network/api_exceptions.dart';
+import '../../../core/router/route_names.dart';
 import '../../../shared/widgets/global_error_widget.dart';
 import '../data/worker_model.dart';
 import '../providers/workers_provider.dart';
@@ -61,6 +62,15 @@ class _WorkersListScreenState extends ConsumerState<WorkersListScreen> {
     }
   }
 
+  Future<void> _safeRefresh() async {
+    ref.invalidate(workersListProvider(_filter));
+    try {
+      await ref.read(workersListProvider(_filter).future);
+    } catch (_) {
+      // Error UI is handled by workersAsync.when
+    }
+  }
+
   String _getScreenTitle() {
     if (widget.modStatus == 'PENDING') return 'Ждут модерации';
     if (widget.modStatus == 'APPROVED' && widget.authStatus == 'ACTIVE') {
@@ -72,7 +82,7 @@ class _WorkersListScreenState extends ConsumerState<WorkersListScreen> {
   }
 
   Future<void> _openWorkerDetail(String workerId) async {
-    await context.push('/worker/$workerId');
+    await context.push('${AppRoutes.workerDetail}/$workerId');
     if (mounted) {
       ref.invalidate(workersListProvider(_filter));
       ref.invalidate(workerStatsProvider);
@@ -92,10 +102,18 @@ class _WorkersListScreenState extends ConsumerState<WorkersListScreen> {
         elevation: 0,
         leading: IconButton(
           icon: const Icon(LucideIcons.arrow_left, color: Color(0xFF0F172A)),
-          onPressed: () => context.pop(),
+          onPressed: () {
+            if (context.canPop()) {
+              context.pop();
+            } else {
+              context.go(AppRoutes.workers);
+            }
+          },
         ),
         title: Text(
           _getScreenTitle(),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: const TextStyle(
             color: Color(0xFF0F172A),
             fontWeight: FontWeight.bold,
@@ -109,7 +127,7 @@ class _WorkersListScreenState extends ConsumerState<WorkersListScreen> {
               color: Color(0xFF0F172A),
             ),
             tooltip: 'Обновить',
-            onPressed: () => ref.invalidate(workersListProvider(_filter)),
+            onPressed: _safeRefresh,
           ),
         ],
       ),
@@ -117,28 +135,26 @@ class _WorkersListScreenState extends ConsumerState<WorkersListScreen> {
         loading: () => const Center(
           child: CircularProgressIndicator(color: Color(0xFF0F172A)),
         ),
-        error: (error, stack) {
+        error: (error, _) {
           final errorMessage = error is ApiException
               ? error.message
               : 'Произошла ошибка при загрузке списка.';
 
           return GlobalErrorWidget(
             message: errorMessage,
-            onRetry: () => ref.invalidate(workersListProvider(_filter)),
+            onRetry: _safeRefresh,
           );
         },
         data: (workers) {
           if (workers.isEmpty) {
             return RefreshIndicator(
               color: const Color(0xFF0F172A),
-              onRefresh: () async {
-                ref.invalidate(workersListProvider(_filter));
-              },
+              onRefresh: _safeRefresh,
               child: ListView(
                 physics: const AlwaysScrollableScrollPhysics(),
                 children: [
                   SizedBox(
-                    height: MediaQuery.of(context).size.height * 0.65,
+                    height: MediaQuery.sizeOf(context).height * 0.65,
                     child: Column(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
@@ -166,9 +182,7 @@ class _WorkersListScreenState extends ConsumerState<WorkersListScreen> {
 
           return RefreshIndicator(
             color: const Color(0xFF0F172A),
-            onRefresh: () async {
-              ref.invalidate(workersListProvider(_filter));
-            },
+            onRefresh: _safeRefresh,
             child: ListView.separated(
               controller: _scrollController,
               padding: const EdgeInsets.all(16),
@@ -187,8 +201,7 @@ class _WorkersListScreenState extends ConsumerState<WorkersListScreen> {
                   );
                 }
 
-                final worker = workers[index];
-                return _buildWorkerCard(context, worker);
+                return _buildWorkerCard(workers[index]);
               },
             ),
           );
@@ -197,7 +210,7 @@ class _WorkersListScreenState extends ConsumerState<WorkersListScreen> {
     );
   }
 
-  Widget _buildWorkerCard(BuildContext context, WorkerModel worker) {
+  Widget _buildWorkerCard(WorkerModel worker) {
     final hasAvatar =
         worker.avatarUrl != null && worker.avatarUrl!.trim().isNotEmpty;
 
@@ -221,26 +234,26 @@ class _WorkersListScreenState extends ConsumerState<WorkersListScreen> {
             padding: const EdgeInsets.all(16),
             child: Row(
               children: [
-                // Avatar
                 CircleAvatar(
                   radius: 30,
                   backgroundColor: Colors.grey.shade100,
                   backgroundImage: hasAvatar
-                      ? NetworkImage(worker.avatarUrl!)
+                      ? ResizeImage(NetworkImage(worker.avatarUrl!), width: 120)
                       : null,
+                  onBackgroundImageError: hasAvatar ? (_, __) {} : null,
                   child: !hasAvatar
                       ? const Icon(LucideIcons.hard_hat, color: Colors.grey)
                       : null,
                 ),
-                const SizedBox(width: 16),
-
-                // Info
+                const SizedBox(width: 14),
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
                         worker.fullName,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
                           fontSize: 16,
                           fontWeight: FontWeight.bold,
@@ -249,45 +262,109 @@ class _WorkersListScreenState extends ConsumerState<WorkersListScreen> {
                       ),
                       const SizedBox(height: 4),
                       Text(
-                        worker.mobile ?? 'Нет телефона',
+                        worker.mobile ?? worker.email ?? 'Контакты не указаны',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: TextStyle(
                           color: Colors.grey.shade600,
                           fontSize: 14,
                         ),
                       ),
-                      if (worker.hasVehicle) ...[
+                      if (worker.isDualRole ||
+                          !worker.onboardingCompleted ||
+                          worker.hasVehicle) ...[
                         const SizedBox(height: 8),
-                        Row(
+                        Wrap(
+                          spacing: 6,
+                          runSpacing: 6,
                           children: [
-                            const Icon(
-                              LucideIcons.car,
-                              size: 14,
-                              color: Colors.blue,
-                            ),
-                            const SizedBox(width: 4),
-                            Expanded(
-                              child: Text(
-                                (worker.vehicleModel != null &&
-                                        worker.vehicleModel!.trim().isNotEmpty)
-                                    ? worker.vehicleModel!
-                                    : 'С автомобилем',
-                                style: const TextStyle(
-                                  color: Colors.blue,
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w500,
+                            if (worker.isDualRole)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 3,
                                 ),
-                                maxLines: 1,
-                                overflow: TextOverflow.ellipsis,
+                                decoration: BoxDecoration(
+                                  color: const Color(0xFFEEF2FF),
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: const Text(
+                                  'Клиент + Мастер',
+                                  style: TextStyle(
+                                    color: Color(0xFF4338CA),
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                                ),
                               ),
-                            ),
+                            if (!worker.onboardingCompleted)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 3,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.orange.shade50,
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Text(
+                                  'Анкета не завершена',
+                                  style: TextStyle(
+                                    color: Colors.orange.shade800,
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                  ),
+                                ),
+                              ),
+                            if (worker.hasVehicle)
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 3,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: Colors.blue.shade50,
+                                  borderRadius: BorderRadius.circular(8),
+                                ),
+                                child: Row(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    const Icon(
+                                      LucideIcons.car,
+                                      size: 12,
+                                      color: Colors.blue,
+                                    ),
+                                    const SizedBox(width: 4),
+                                    ConstrainedBox(
+                                      constraints: const BoxConstraints(
+                                        maxWidth: 140,
+                                      ),
+                                      child: Text(
+                                        (worker.vehicleModel != null &&
+                                                worker.vehicleModel!
+                                                    .trim()
+                                                    .isNotEmpty)
+                                            ? worker.vehicleModel!
+                                            : 'С авто',
+                                        maxLines: 1,
+                                        overflow: TextOverflow.ellipsis,
+                                        style: const TextStyle(
+                                          color: Colors.blue,
+                                          fontSize: 11,
+                                          fontWeight: FontWeight.w600,
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
                           ],
                         ),
                       ],
                     ],
                   ),
                 ),
-
-                // Trailing Icon
+                const SizedBox(width: 8),
                 const Icon(LucideIcons.chevron_right, color: Colors.grey),
               ],
             ),

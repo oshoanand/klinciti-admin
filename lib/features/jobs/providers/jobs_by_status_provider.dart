@@ -1,73 +1,125 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/network/api_client.dart';
+import '../../../core/network/api_exceptions.dart';
+import '../../auth/providers/auth_provider.dart';
 import '../data/job_model.dart';
 
-// ==========================================
-// PAGINATED JOBS BY STATUS PROVIDER
-// ==========================================
 final jobsByStatusProvider = AsyncNotifierProvider.autoDispose
-    .family<JobsByStatusNotifier, List<JobModel>, String>(() {
-      return JobsByStatusNotifier();
-    });
+    .family<JobsByStatusNotifier, List<JobModel>, String>(
+      JobsByStatusNotifier.new,
+    );
 
 class JobsByStatusNotifier
     extends AutoDisposeFamilyAsyncNotifier<List<JobModel>, String> {
-  // Pagination State
+  static const int _limit = 20;
+
   int _page = 1;
-  final int _limit = 20;
   bool _hasMore = true;
-  bool _isFetchingMore = false; // Guard to prevent duplicate network requests
+  bool _isFetchingMore = false;
+  int _generation = 0;
+
+  bool get hasMore => _hasMore;
+  bool get isFetchingMore => _isFetchingMore;
 
   @override
   Future<List<JobModel>> build(String arg) async {
-    // 'arg' contains the status (e.g., "PENDING") passed from the UI
+    final gen = ++_generation;
     _page = 1;
     _hasMore = true;
-    return _fetchPage(1);
-  }
+    _isFetchingMore = false;
 
-  Future<List<JobModel>> _fetchPage(int pageIndex) async {
-    final api = ref.read(apiClientProvider);
+    ref.onDispose(() {
+      _generation++;
+    });
 
-    final response = await api.dio.get(
-      '/jobs/by-status',
-      queryParameters: {'status': arg, 'page': pageIndex, 'limit': _limit},
+    final isAuthenticated = ref.watch(isAuthenticatedProvider);
+    final userId = ref.watch(
+      currentUserProvider.select((u) => u?['id']?.toString().trim()),
     );
+    ref.watch(authSessionEpochProvider);
 
-    final List data = response.data['data'] ?? [];
-    final meta = response.data['meta'] ?? {};
-
-    final total = meta['total'] ?? 0;
-
-    // Parse the JSON into our JobModel (which now safely handles the photos array)
-    final jobs = data
-        .map((json) => JobModel.fromJson(json as Map<String, dynamic>))
-        .toList();
-
-    // ✅ FIX: Corrected multiplication syntax to check if we fetched everything
-    if (pageIndex * _limit >= total) {
+    if (!isAuthenticated || userId == null || userId.isEmpty) {
       _hasMore = false;
+      return Completer<List<JobModel>>().future;
     }
 
+    final jobs = await _fetchPage(1);
+    if (gen != _generation) {
+      return Completer<List<JobModel>>().future;
+    }
     return jobs;
   }
 
+  Future<List<JobModel>> _fetchPage(int pageIndex) async {
+    try {
+      final api = ref.read(apiClientProvider);
+
+      final response = await api.dio.get(
+        '/jobs/by-status',
+        queryParameters: {
+          'status': arg.trim().toUpperCase(),
+          'page': pageIndex,
+          'limit': _limit,
+        },
+      );
+
+      final raw = response.data;
+      final List<dynamic> data = (raw is Map && raw['data'] is List)
+          ? raw['data'] as List<dynamic>
+          : (raw is List ? raw : const []);
+      final meta = (raw is Map && raw['meta'] is Map)
+          ? Map<String, dynamic>.from(raw['meta'] as Map)
+          : const <String, dynamic>{};
+
+      final int? total = int.tryParse((meta['total'] ?? '').toString());
+
+      final jobs = data
+          .whereType()
+          .map((json) => JobModel.fromJson(Map<String, dynamic>.from(json)))
+          .toList();
+
+      if ((total != null && total >= 0 && pageIndex * _limit >= total) ||
+          jobs.length < _limit) {
+        _hasMore = false;
+      }
+
+      return jobs;
+    } catch (e) {
+      throw ApiException.fromDioException(e);
+    }
+  }
+
   Future<void> loadMore() async {
-    if (_isFetchingMore || !_hasMore || state.hasError || state.value == null) {
+    final currentList = state.valueOrNull;
+    if (_isFetchingMore || !_hasMore || state.hasError || currentList == null) {
       return;
     }
 
+    final gen = _generation;
     _isFetchingMore = true;
-    _page++;
+    final nextPage = _page + 1;
 
     try {
-      final newJobs = await _fetchPage(_page);
-      state = AsyncData([...state.value!, ...newJobs]);
-    } catch (error) {
-      _page--; // Revert so user can try again
+      final newJobs = await _fetchPage(nextPage);
+      if (gen != _generation) return;
+
+      final latest = state.valueOrNull ?? currentList;
+      final existingIds = latest.map((j) => j.id).toSet();
+      final uniqueNew = newJobs
+          .where((j) => !existingIds.contains(j.id))
+          .toList();
+
+      _page = nextPage;
+      state = AsyncData([...latest, ...uniqueNew]);
+    } catch (_) {
+      // Keep current `_page` so scrolling again can retry
     } finally {
-      _isFetchingMore = false;
+      if (gen == _generation) {
+        _isFetchingMore = false;
+      }
     }
   }
 }

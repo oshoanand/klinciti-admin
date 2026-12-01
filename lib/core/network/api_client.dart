@@ -5,6 +5,9 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 import 'api_exceptions.dart';
 
+/// App identity sent on every backend request (`X-App-Context` & auth payloads)
+const String kAppContext = 'ADMINISTRATOR';
+
 /// Centralized secure storage keys
 abstract final class StorageKeys {
   static const String jwtToken = 'jwt_token';
@@ -20,13 +23,8 @@ final secureStorageProvider = Provider<FlutterSecureStorage>((ref) {
   );
 });
 
-/// Optional callback hook for syncing Riverpod auth state on 401
+/// Callback hook for syncing Riverpod auth state on 401 / 403 context mismatch
 final onUnauthorizedProvider = StateProvider<VoidCallback?>((ref) => null);
-
-/// Optional callback hook for opening the OAuth completion sheet on 403
-final onOAuthOnboardingRequiredProvider = StateProvider<VoidCallback?>(
-  (ref) => null,
-);
 
 /// Provider for the ApiClient
 final apiClientProvider = Provider<ApiClient>((ref) {
@@ -34,8 +32,6 @@ final apiClientProvider = Provider<ApiClient>((ref) {
   final client = ApiClient(
     storage,
     onUnauthorized: () => ref.read(onUnauthorizedProvider)?.call(),
-    onOAuthOnboardingRequired: () =>
-        ref.read(onOAuthOnboardingRequiredProvider)?.call(),
   );
   ref.onDispose(client.dispose);
   return client;
@@ -44,7 +40,6 @@ final apiClientProvider = Provider<ApiClient>((ref) {
 class ApiClient {
   static const String _envBaseUrl = String.fromEnvironment('API_BASE_URL');
 
-  /// Resolves API base URL from `--dart-define` / `--dart-define-from-file`.
   static String get baseUrl {
     final resolved = _envBaseUrl.trim().isNotEmpty
         ? _envBaseUrl.trim()
@@ -64,13 +59,11 @@ class ApiClient {
   final Dio dio;
   final FlutterSecureStorage storage;
   final VoidCallback? onUnauthorized;
-  final VoidCallback? onOAuthOnboardingRequired;
   final Uri _baseUri;
 
   bool _isHandlingUnauthorized = false;
-  bool _isHandlingOAuthRequired = false;
 
-  ApiClient(this.storage, {this.onUnauthorized, this.onOAuthOnboardingRequired})
+  ApiClient(this.storage, {this.onUnauthorized})
     : _baseUri = Uri.parse(baseUrl),
       dio = Dio(
         BaseOptions(
@@ -83,7 +76,7 @@ class ApiClient {
       ) {
     if (kDebugMode) {
       debugPrint(
-        '🌐 ApiClient baseUrl: $baseUrl '
+        '🌐 ApiClient [$kAppContext] baseUrl:$baseUrl '
         '(from env: ${_envBaseUrl.trim().isNotEmpty})',
       );
     }
@@ -91,49 +84,63 @@ class ApiClient {
     dio.interceptors.add(
       InterceptorsWrapper(
         // ==========================================
-        // 1. STRICT ORIGIN-SCOPED TOKEN INJECTION
+        // 1. STRICT ORIGIN-SCOPED TOKEN & CONTEXT INJECTION
         // ==========================================
         onRequest: (options, handler) async {
           final isOurBackend = _isBackendUri(options.uri);
 
-          // Set JSON Content-Type only when sending a non-FormData body
-          // (prevents Fastify FST_ERR_CTP_EMPTY_JSON_BODY on empty PATCH/DELETE)
-          if (options.data == null || options.data is FormData) {
-            options.contentType = null;
-            options.headers.removeWhere(
-              (k, _) => k.toLowerCase() == Headers.contentTypeHeader,
-            );
-          } else {
-            options.contentType ??= Headers.jsonContentType;
-          }
-
           if (isOurBackend) {
+            // Apply JSON Content-Type only to Fastify requests
+            if (options.data == null || options.data is FormData) {
+              options.contentType = null;
+              options.headers.removeWhere(
+                (k, _) => k.toLowerCase() == Headers.contentTypeHeader,
+              );
+            } else {
+              options.contentType ??= Headers.jsonContentType;
+            }
+
+            options.headers['X-App-Context'] = kAppContext;
             final token = await getToken();
             if (token != null && token.isNotEmpty) {
               options.headers['Authorization'] = 'Bearer $token';
             }
           } else {
-            // Never forward backend JWTs to presigned MinIO/S3 or external hosts
-            options.headers.remove('Authorization');
+            // External hosts (MinIO presigned PUTs): preserve caller's exact Content-Type
+            options.headers.removeWhere(
+              (k, _) =>
+                  k.toLowerCase() == 'authorization' ||
+                  k.toLowerCase() == 'x-app-context',
+            );
           }
 
           return handler.next(options);
         },
 
         // ==========================================
-        // 2. DEBOUNCED 401 & 403 OAUTH HANDLERS
+        // 2. DEBOUNCED 401 & 403 SESSION INVALIDATION
         // ==========================================
         onError: (DioException error, handler) async {
           final isOurBackend = _isBackendUri(error.requestOptions.uri);
           final statusCode = error.response?.statusCode;
-          final hadAuthHeader =
-              error.requestOptions.headers['Authorization'] != null;
+          final hadAuthHeader = error.requestOptions.headers.keys.any(
+            (k) => k.toLowerCase() == 'authorization',
+          );
 
-          // A. 401 Session Expiration (debounced across parallel in-flight requests)
-          if (isOurBackend &&
+          final responseData = error.response?.data;
+          final errorCode = responseData is Map
+              ? responseData['code']?.toString().trim()
+              : null;
+
+          final shouldForceLogout =
+              isOurBackend &&
               hadAuthHeader &&
-              statusCode == 401 &&
-              !_isHandlingUnauthorized) {
+              (statusCode == 401 ||
+                  (statusCode == 403 &&
+                      (errorCode == ApiException.appContextMismatchCode ||
+                          errorCode == ApiException.accountDeletedCode)));
+
+          if (shouldForceLogout && !_isHandlingUnauthorized) {
             _isHandlingUnauthorized = true;
             try {
               await clearSession();
@@ -145,32 +152,11 @@ class ApiClient {
             }
           }
 
-          // B. 403 OAuth Onboarding Required (preserves JWT so user can verify phone)
-          final responseData = error.response?.data;
-          final errorCode = responseData is Map
-              ? responseData['code']?.toString()
-              : null;
-
-          if (isOurBackend &&
-              statusCode == 403 &&
-              errorCode == ApiException.oauthOnboardingRequiredCode &&
-              !_isHandlingOAuthRequired) {
-            _isHandlingOAuthRequired = true;
-            try {
-              onOAuthOnboardingRequired?.call();
-            } finally {
-              Future.delayed(const Duration(seconds: 1), () {
-                _isHandlingOAuthRequired = false;
-              });
-            }
-          }
-
           return handler.next(error);
         },
       ),
     );
 
-    // Full debug logging (completely stripped in release builds)
     if (kDebugMode) {
       dio.interceptors.add(
         LogInterceptor(
@@ -185,17 +171,12 @@ class ApiClient {
     }
   }
 
-  /// Strictly verifies scheme, host, and port so Bearer tokens cannot leak to
-  /// spoofed prefix domains or presigned storage URLs.
   bool _isBackendUri(Uri uri) {
     return uri.scheme == _baseUri.scheme &&
         uri.host == _baseUri.host &&
         uri.port == _baseUri.port;
   }
 
-  // ==========================================
-  // 3. SAFE LIVE TOKEN & SESSION HELPERS
-  // ==========================================
   Future<String?> getToken() async {
     try {
       return await storage.read(key: StorageKeys.jwtToken);

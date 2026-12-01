@@ -1,7 +1,9 @@
 import 'package:dio/dio.dart';
 
 class ApiException implements Exception {
-  static const String oauthOnboardingRequiredCode = 'OAUTH_ONBOARDING_REQUIRED';
+  static const String appContextMismatchCode = 'APP_CONTEXT_MISMATCH';
+  static const String roleNotEnabledCode = 'ROLE_NOT_ENABLED';
+  static const String accountDeletedCode = 'ACCOUNT_DELETED';
 
   final String message;
   final int? statusCode;
@@ -10,8 +12,12 @@ class ApiException implements Exception {
 
   ApiException(this.message, {this.statusCode, this.code, this.retryAfter});
 
-  bool get isOAuthOnboardingRequired =>
-      statusCode == 403 && code == oauthOnboardingRequiredCode;
+  bool get isAppContextMismatch =>
+      statusCode == 403 && code == appContextMismatchCode;
+
+  bool get isRoleNotEnabled => statusCode == 403 && code == roleNotEnabledCode;
+
+  bool get isAccountDeleted => statusCode == 403 && code == accountDeletedCode;
 
   factory ApiException.fromDioException(dynamic error) {
     if (error is ApiException) return error;
@@ -38,7 +44,6 @@ class ApiException implements Exception {
         }
       }
 
-      // Handle network timeouts, offline states, and cancelled requests
       switch (error.type) {
         case DioExceptionType.connectionTimeout:
         case DioExceptionType.sendTimeout:
@@ -56,7 +61,6 @@ class ApiException implements Exception {
             statusCode: statusCode,
           );
         default:
-          // Covers badResponse, transformTimeout, unknown, and any future Dio types
           return ApiException(
             'Упс! Что-то пошло не так. Повторите попытку позже.',
             statusCode: statusCode,

@@ -1,7 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/network/api_exceptions.dart';
+import '../../auth/providers/auth_provider.dart';
 import '../data/finance_models.dart';
 import '../data/finance_repository.dart';
 
@@ -72,63 +75,95 @@ class AdminFinanceState {
 
 final adminFinanceProvider =
     StateNotifierProvider<AdminFinanceNotifier, AdminFinanceState>((ref) {
-      return AdminFinanceNotifier(ref.watch(adminFinanceRepositoryProvider));
+      final isAuthenticated = ref.watch(isAuthenticatedProvider);
+      final userId = ref.watch(
+        currentUserProvider.select((u) => u?['id']?.toString().trim()),
+      );
+      final isSuperAdmin = ref.watch(isSuperAdminProvider);
+      ref.watch(authSessionEpochProvider);
+
+      final hasAccess =
+          isAuthenticated &&
+          userId != null &&
+          userId.isNotEmpty &&
+          isSuperAdmin;
+
+      return AdminFinanceNotifier(
+        ref.watch(adminFinanceRepositoryProvider),
+        hasAccess: hasAccess,
+      );
     });
 
 class AdminFinanceNotifier extends StateNotifier<AdminFinanceState> {
   final AdminFinanceRepository _repo;
-  bool _isFetchingInitial = false;
+  final bool _hasAccess;
 
-  AdminFinanceNotifier(this._repo) : super(const AdminFinanceState()) {
-    loadInitial();
+  bool _isFetchingInitial = false;
+  int _paymentsSeq = 0;
+
+  AdminFinanceNotifier(this._repo, {required bool hasAccess})
+    : _hasAccess = hasAccess,
+      super(const AdminFinanceState()) {
+    if (_hasAccess) {
+      unawaited(loadInitial());
+    }
   }
 
-  String _formatError(Object e) {
-    if (e is ApiException) return e.message;
-    return e.toString();
+  String _formatError(Object e) => ApiException.fromDioException(e).message;
+
+  void _debugLog(String message) {
+    if (kDebugMode) {
+      debugPrint(message);
+    }
+  }
+
+  void _assertAccess() {
+    if (!_hasAccess) {
+      throw ApiException(
+        'Недостаточно прав для управления финансами',
+        statusCode: 403,
+      );
+    }
   }
 
   Future<void> loadInitial() async {
-    if (_isFetchingInitial) return;
+    if (!_hasAccess || !mounted || _isFetchingInitial) return;
     _isFetchingInitial = true;
+    final seq = ++_paymentsSeq;
 
-    if (mounted) {
-      state = state.copyWith(isLoading: true, clearError: true);
-    }
+    state = state.copyWith(isLoading: true, clearError: true);
 
     PlatformFinanceSettings? loadedSettings = state.settings;
     PaginatedPaymentsResponse? paymentsRes;
     String? firstError;
 
     try {
-      // Run both requests concurrently, but catch independently so one failure
-      // never blocks the other tab from rendering.
       await Future.wait([
         () async {
           try {
-            debugPrint('➡️ [Finance] GET /admin/finance/settings');
+            _debugLog('➡️ [Finance] GET /admin/finance/settings');
             loadedSettings = await _repo.getSettings();
           } catch (e, st) {
-            debugPrint('❌ [Finance] getSettings failed: $e\n$st');
+            _debugLog('❌ [Finance] getSettings failed: $e\n$st');
             firstError ??= _formatError(e);
           }
         }(),
         () async {
           try {
-            debugPrint('➡️ [Finance] GET /admin/finance/payments');
+            _debugLog('➡️ [Finance] GET /admin/finance/payments');
             paymentsRes = await _repo.getPayments(
               page: 1,
               status: state.selectedStatus,
               search: state.searchQuery,
             );
           } catch (e, st) {
-            debugPrint('❌ [Finance] getPayments failed: $e\n$st');
+            _debugLog('❌ [Finance] getPayments failed: $e\n$st');
             firstError ??= _formatError(e);
           }
         }(),
       ]);
 
-      if (!mounted) return;
+      if (!mounted || seq != _paymentsSeq) return;
       state = state.copyWith(
         settings: loadedSettings,
         summary: paymentsRes?.summary ?? state.summary,
@@ -145,17 +180,19 @@ class AdminFinanceNotifier extends StateNotifier<AdminFinanceState> {
   }
 
   Future<void> refreshPayments({String? status, String? search}) async {
+    if (!_hasAccess || !mounted) return;
+
+    final seq = ++_paymentsSeq;
     final nextStatus = status ?? state.selectedStatus;
     final nextSearch = search ?? state.searchQuery;
 
-    if (mounted) {
-      state = state.copyWith(
-        selectedStatus: nextStatus,
-        searchQuery: nextSearch,
-        isLoading: true,
-        clearError: true,
-      );
-    }
+    state = state.copyWith(
+      selectedStatus: nextStatus,
+      searchQuery: nextSearch,
+      isLoading: true,
+      isLoadingMore: false,
+      clearError: true,
+    );
 
     try {
       final res = await _repo.getPayments(
@@ -163,7 +200,7 @@ class AdminFinanceNotifier extends StateNotifier<AdminFinanceState> {
         status: nextStatus,
         search: nextSearch,
       );
-      if (!mounted) return;
+      if (!mounted || seq != _paymentsSeq) return;
       state = state.copyWith(
         summary: res.summary,
         payments: res.items,
@@ -173,24 +210,35 @@ class AdminFinanceNotifier extends StateNotifier<AdminFinanceState> {
         clearError: true,
       );
     } catch (e, st) {
-      debugPrint('❌ [Finance] refreshPayments failed: $e\n$st');
-      if (!mounted) return;
+      _debugLog('❌ [Finance] refreshPayments failed: $e\n$st');
+      if (!mounted || seq != _paymentsSeq) return;
       state = state.copyWith(isLoading: false, error: _formatError(e));
     }
   }
 
   Future<void> loadMorePayments() async {
-    if (state.isLoading || state.isLoadingMore || !state.hasMore) return;
+    if (!_hasAccess ||
+        !mounted ||
+        state.isLoading ||
+        state.isLoadingMore ||
+        !state.hasMore) {
+      return;
+    }
+
+    final seq = _paymentsSeq;
+    final targetStatus = state.selectedStatus;
+    final targetSearch = state.searchQuery;
+    final nextPage = state.page + 1;
+
     state = state.copyWith(isLoadingMore: true);
 
     try {
-      final nextPage = state.page + 1;
       final res = await _repo.getPayments(
         page: nextPage,
-        status: state.selectedStatus,
-        search: state.searchQuery,
+        status: targetStatus,
+        search: targetSearch,
       );
-      if (!mounted) return;
+      if (!mounted || seq != _paymentsSeq) return;
       state = state.copyWith(
         payments: [...state.payments, ...res.items],
         page: res.page,
@@ -198,13 +246,18 @@ class AdminFinanceNotifier extends StateNotifier<AdminFinanceState> {
         isLoadingMore: false,
       );
     } catch (e, st) {
-      debugPrint('❌ [Finance] loadMorePayments failed: $e\n$st');
-      if (!mounted) return;
+      _debugLog('❌ [Finance] loadMorePayments failed: $e\n$st');
+      if (!mounted || seq != _paymentsSeq) return;
       state = state.copyWith(isLoadingMore: false);
     }
   }
 
   Future<void> saveSettings(PlatformFinanceSettings updated) async {
+    _assertAccess();
+    if (state.isSavingSettings) {
+      throw ApiException('Сохранение настроек уже выполняется');
+    }
+
     state = state.copyWith(isSavingSettings: true, clearError: true);
     try {
       final saved = await _repo.updateSettings(updated);
@@ -214,16 +267,25 @@ class AdminFinanceNotifier extends StateNotifier<AdminFinanceState> {
       if (mounted) {
         state = state.copyWith(isSavingSettings: false);
       }
-      rethrow;
+      throw ApiException.fromDioException(e);
     }
   }
 
   Future<JsonMap> runBatchNow() async {
-    state = state.copyWith(isRunningBatch: true);
+    _assertAccess();
+    if (state.isRunningBatch) {
+      throw ApiException('Пакетная выплата уже выполняется');
+    }
+
+    state = state.copyWith(isRunningBatch: true, clearError: true);
     try {
       final result = await _repo.runPayoutsBatchNow();
-      await refreshPayments();
+      if (mounted) {
+        await refreshPayments();
+      }
       return result;
+    } catch (e) {
+      throw ApiException.fromDioException(e);
     } finally {
       if (mounted) {
         state = state.copyWith(isRunningBatch: false);
@@ -236,12 +298,19 @@ class AdminFinanceNotifier extends StateNotifier<AdminFinanceState> {
     required double amount,
     required String reason,
   }) async {
-    await _repo.issueRefund(
-      paymentId: paymentId,
-      amount: amount,
-      reason: reason,
-    );
-    await refreshPayments();
+    _assertAccess();
+    try {
+      await _repo.issueRefund(
+        paymentId: paymentId,
+        amount: amount,
+        reason: reason,
+      );
+      if (mounted) {
+        await refreshPayments();
+      }
+    } catch (e) {
+      throw ApiException.fromDioException(e);
+    }
   }
 
   Future<void> togglePayoutBlock({
@@ -249,11 +318,18 @@ class AdminFinanceNotifier extends StateNotifier<AdminFinanceState> {
     required bool blocked,
     String? reason,
   }) async {
-    await _repo.setPaymentPayoutBlock(
-      paymentId: paymentId,
-      blocked: blocked,
-      reason: reason,
-    );
-    await refreshPayments();
+    _assertAccess();
+    try {
+      await _repo.setPaymentPayoutBlock(
+        paymentId: paymentId,
+        blocked: blocked,
+        reason: reason,
+      );
+      if (mounted) {
+        await refreshPayments();
+      }
+    } catch (e) {
+      throw ApiException.fromDioException(e);
+    }
   }
 }

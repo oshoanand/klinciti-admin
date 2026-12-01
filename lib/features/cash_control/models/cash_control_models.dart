@@ -1,3 +1,29 @@
+int _toInt(dynamic value, {int fallback = 0}) {
+  if (value is int) return value;
+  if (value is num) return value.toInt();
+  if (value is String) {
+    final clean = value.trim();
+    return int.tryParse(clean) ?? double.tryParse(clean)?.toInt() ?? fallback;
+  }
+  return fallback;
+}
+
+double _toDouble(dynamic value, {double fallback = 0.0}) {
+  if (value is double) return value;
+  if (value is num) return value.toDouble();
+  if (value is String) {
+    return double.tryParse(value.replaceAll(',', '.').trim()) ?? fallback;
+  }
+  return fallback;
+}
+
+String? _cleanStr(dynamic value) {
+  if (value == null) return null;
+  final trimmed = value.toString().trim();
+  if (trimmed.isEmpty || trimmed.toLowerCase() == 'null') return null;
+  return trimmed;
+}
+
 class CashSummary {
   final int totalDebtKopeks;
   final int totalSettledKopeks;
@@ -14,11 +40,11 @@ class CashSummary {
   });
 
   factory CashSummary.fromJson(Map<String, dynamic> json) => CashSummary(
-    totalDebtKopeks: (json['totalDebtKopeks'] as num? ?? 0).toInt(),
-    totalSettledKopeks: (json['totalSettledKopeks'] as num? ?? 0).toInt(),
-    debtorCount: (json['debtorCount'] as num? ?? 0).toInt(),
-    blockedWorkersCount: (json['blockedWorkersCount'] as num? ?? 0).toInt(),
-    openDisputesCount: (json['openDisputesCount'] as num? ?? 0).toInt(),
+    totalDebtKopeks: _toInt(json['totalDebtKopeks']),
+    totalSettledKopeks: _toInt(json['totalSettledKopeks']),
+    debtorCount: _toInt(json['debtorCount']),
+    blockedWorkersCount: _toInt(json['blockedWorkersCount']),
+    openDisputesCount: _toInt(json['openDisputesCount']),
   );
 }
 
@@ -53,29 +79,41 @@ class WorkerCashItem {
     required this.daysInDebt,
   });
 
-  bool get isSuspended => authStatus.toUpperCase() == 'SUSPENDED';
+  bool get isSuspended =>
+      authStatus.toUpperCase() == 'SUSPENDED' ||
+      authStatus.toUpperCase() == 'BLOCKED';
 
-  factory WorkerCashItem.fromJson(Map<String, dynamic> json) => WorkerCashItem(
-    workerId: json['worker_id'].toString(),
-    name: (json['name']?.toString().trim().isNotEmpty ?? false)
-        ? json['name'].toString()
-        : 'Без имени',
-    mobile: json['mobile']?.toString(),
-    image: json['image']?.toString(),
-    authStatus: (json['auth_status'] ?? 'ACTIVE').toString(),
-    balanceKopeks: (json['balance_kopeks'] as num? ?? 0).toInt(),
-    dueKopeks: (json['due_kopeks'] as num? ?? 0).toInt(),
-    debtLimitKopeks: (json['debt_limit_kopeks'] as num? ?? -300000).toInt(),
-    canAcceptCash: json['can_accept_cash'] == true,
-    manualCashBan: json['manual_cash_ban'] == true,
-    debtBlockedAt: json['debt_blocked_at'] != null
-        ? DateTime.tryParse(json['debt_blocked_at'].toString())
-        : null,
-    debtSince: json['debt_since'] != null
-        ? DateTime.tryParse(json['debt_since'].toString())
-        : null,
-    daysInDebt: (json['days_in_debt'] as num? ?? 0).toInt(),
-  );
+  factory WorkerCashItem.fromJson(Map<String, dynamic> json) {
+    final blockedRaw = _cleanStr(
+      json['debt_blocked_at'] ?? json['debtBlockedAt'],
+    );
+    final sinceRaw = _cleanStr(json['debt_since'] ?? json['debtSince']);
+
+    return WorkerCashItem(
+      workerId:
+          (_cleanStr(json['worker_id'] ?? json['workerId'] ?? json['id']) ??
+          ''),
+      name: _cleanStr(json['name']) ?? 'Без имени',
+      mobile: _cleanStr(json['mobile']),
+      image: _cleanStr(json['image']),
+      authStatus:
+          (_cleanStr(json['auth_status'] ?? json['authStatus']) ?? 'ACTIVE')
+              .toUpperCase(),
+      balanceKopeks: _toInt(json['balance_kopeks'] ?? json['balanceKopeks']),
+      dueKopeks: _toInt(json['due_kopeks'] ?? json['dueKopeks']),
+      debtLimitKopeks: _toInt(
+        json['debt_limit_kopeks'] ?? json['debtLimitKopeks'],
+        fallback: -300000,
+      ),
+      canAcceptCash:
+          json['can_accept_cash'] == true || json['canAcceptCash'] == true,
+      manualCashBan:
+          json['manual_cash_ban'] == true || json['manualCashBan'] == true,
+      debtBlockedAt: blockedRaw != null ? DateTime.tryParse(blockedRaw) : null,
+      debtSince: sinceRaw != null ? DateTime.tryParse(sinceRaw) : null,
+      daysInDebt: _toInt(json['days_in_debt'] ?? json['daysInDebt']),
+    );
+  }
 }
 
 class OpenCashDispute {
@@ -97,19 +135,25 @@ class OpenCashDispute {
     this.updatedAt,
   });
 
-  factory OpenCashDispute.fromJson(Map<String, dynamic> json) =>
-      OpenCashDispute(
-        id: json['id'].toString(),
-        workerId: json['worker_id']?.toString(),
-        customerId: json['customer_id'].toString(),
-        totalAmountKopeks: (json['total_amount_kopeks'] as num? ?? 0).toInt(),
-        platformCommissionKopeks:
-            (json['platform_commission_kopeks'] as num? ?? 0).toInt(),
-        reason: json['cash_dispute_reason']?.toString(),
-        updatedAt: json['updated_at'] != null
-            ? DateTime.tryParse(json['updated_at'].toString())
-            : null,
-      );
+  String get shortId =>
+      id.length >= 8 ? id.substring(0, 8).toUpperCase() : id.toUpperCase();
+
+  factory OpenCashDispute.fromJson(Map<String, dynamic> json) {
+    final updatedRaw = _cleanStr(json['updated_at'] ?? json['updatedAt']);
+    return OpenCashDispute(
+      id: (_cleanStr(json['id']) ?? ''),
+      workerId: _cleanStr(json['worker_id'] ?? json['workerId']),
+      customerId: (_cleanStr(json['customer_id'] ?? json['customerId']) ?? ''),
+      totalAmountKopeks: _toInt(
+        json['total_amount_kopeks'] ?? json['totalAmountKopeks'],
+      ),
+      platformCommissionKopeks: _toInt(
+        json['platform_commission_kopeks'] ?? json['platformCommissionKopeks'],
+      ),
+      reason: _cleanStr(json['cash_dispute_reason'] ?? json['reason']),
+      updatedAt: updatedRaw != null ? DateTime.tryParse(updatedRaw) : null,
+    );
+  }
 }
 
 class WorkerLedgerEntry {
@@ -135,21 +179,26 @@ class WorkerLedgerEntry {
     this.createdAt,
   });
 
-  factory WorkerLedgerEntry.fromJson(Map<String, dynamic> json) =>
-      WorkerLedgerEntry(
-        id: json['id'].toString(),
-        jobId: json['job_id']?.toString(),
-        entryType: (json['entry_type'] ?? '').toString(),
-        amountKopeks: (json['amount_kopeks'] as num? ?? 0).toInt(),
-        balanceBeforeKopeks: (json['balance_before_kopeks'] as num? ?? 0)
-            .toInt(),
-        balanceAfterKopeks: (json['balance_after_kopeks'] as num? ?? 0).toInt(),
-        createdByName: json['created_by_name']?.toString(),
-        note: json['note']?.toString(),
-        createdAt: json['created_at'] != null
-            ? DateTime.tryParse(json['created_at'].toString())
-            : null,
-      );
+  factory WorkerLedgerEntry.fromJson(Map<String, dynamic> json) {
+    final createdRaw = _cleanStr(json['created_at'] ?? json['createdAt']);
+    return WorkerLedgerEntry(
+      id: (_cleanStr(json['id']) ?? ''),
+      jobId: _cleanStr(json['job_id'] ?? json['jobId']),
+      entryType: (_cleanStr(json['entry_type'] ?? json['entryType']) ?? ''),
+      amountKopeks: _toInt(json['amount_kopeks'] ?? json['amountKopeks']),
+      balanceBeforeKopeks: _toInt(
+        json['balance_before_kopeks'] ?? json['balanceBeforeKopeks'],
+      ),
+      balanceAfterKopeks: _toInt(
+        json['balance_after_kopeks'] ?? json['balanceAfterKopeks'],
+      ),
+      createdByName: _cleanStr(
+        json['created_by_name'] ?? json['createdByName'],
+      ),
+      note: _cleanStr(json['note']),
+      createdAt: createdRaw != null ? DateTime.tryParse(createdRaw) : null,
+    );
+  }
 }
 
 class PlatformCashSettings {
@@ -187,31 +236,42 @@ class PlatformCashSettings {
     this.reminderCooldownHours = 24,
   });
 
-  factory PlatformCashSettings.fromJson(
-    Map<String, dynamic> json,
-  ) => PlatformCashSettings(
-    cashEnabled: json['cashEnabled'] != false,
-    maxCashOrderRub: (json['maxCashOrderRub'] as num? ?? 15000).toDouble(),
-    cashCommissionPercent: (json['cashCommissionPercent'] as num? ?? 15)
-        .toDouble(),
-    cardCommissionPercent: (json['cardCommissionPercent'] as num? ?? 12)
-        .toDouble(),
-    minCommissionRub: (json['minCommissionRub'] as num? ?? 0).toDouble(),
-    defaultDebtLimitRub: (json['defaultDebtLimitRub'] as num? ?? -3000)
-        .toDouble(),
-    warningThresholdPercent: (json['warningThresholdPercent'] as num? ?? 75)
-        .toInt(),
-    autoUnblockOnSettlement: json['autoUnblockOnSettlement'] != false,
-    autoBlockOverdueWorkers: json['autoBlockOverdueWorkers'] != false,
-    overdueMinDebtRub: (json['overdueMinDebtRub'] as num? ?? 100).toDouble(),
-    overdueWarningDays: (json['overdueWarningDays'] as num? ?? 2).toInt(),
-    overdueCashBlockDays: (json['overdueCashBlockDays'] as num? ?? 3).toInt(),
-    overdueAccountSuspendDays: (json['overdueAccountSuspendDays'] as num? ?? 7)
-        .toInt(),
-    autoRemindersEnabled: json['autoRemindersEnabled'] != false,
-    reminderCooldownHours: (json['reminderCooldownHours'] as num? ?? 24)
-        .toInt(),
-  );
+  factory PlatformCashSettings.fromJson(Map<String, dynamic> json) =>
+      PlatformCashSettings(
+        cashEnabled: json['cashEnabled'] != false,
+        maxCashOrderRub: _toDouble(json['maxCashOrderRub'], fallback: 15000),
+        cashCommissionPercent: _toDouble(
+          json['cashCommissionPercent'],
+          fallback: 15,
+        ),
+        cardCommissionPercent: _toDouble(
+          json['cardCommissionPercent'],
+          fallback: 12,
+        ),
+        minCommissionRub: _toDouble(json['minCommissionRub']),
+        defaultDebtLimitRub: _toDouble(
+          json['defaultDebtLimitRub'],
+          fallback: -3000,
+        ),
+        warningThresholdPercent: _toInt(
+          json['warningThresholdPercent'],
+          fallback: 75,
+        ),
+        autoUnblockOnSettlement: json['autoUnblockOnSettlement'] != false,
+        autoBlockOverdueWorkers: json['autoBlockOverdueWorkers'] != false,
+        overdueMinDebtRub: _toDouble(json['overdueMinDebtRub'], fallback: 100),
+        overdueWarningDays: _toInt(json['overdueWarningDays'], fallback: 2),
+        overdueCashBlockDays: _toInt(json['overdueCashBlockDays'], fallback: 3),
+        overdueAccountSuspendDays: _toInt(
+          json['overdueAccountSuspendDays'],
+          fallback: 7,
+        ),
+        autoRemindersEnabled: json['autoRemindersEnabled'] != false,
+        reminderCooldownHours: _toInt(
+          json['reminderCooldownHours'],
+          fallback: 24,
+        ),
+      );
 
   Map<String, dynamic> toPatchJson() => {
     'cashEnabled': cashEnabled,
@@ -247,12 +307,10 @@ class OverdueReportItem {
 
   factory OverdueReportItem.fromJson(Map<String, dynamic> json) =>
       OverdueReportItem(
-        workerId: json['workerId'].toString(),
-        name: (json['name']?.toString().trim().isNotEmpty ?? false)
-            ? json['name'].toString()
-            : 'Без имени',
-        daysInDebt: (json['daysInDebt'] as num? ?? 0).toInt(),
-        debtKopeks: (json['debtKopeks'] as num? ?? 0).toInt(),
+        workerId: (_cleanStr(json['workerId'] ?? json['worker_id']) ?? ''),
+        name: _cleanStr(json['name']) ?? 'Без имени',
+        daysInDebt: _toInt(json['daysInDebt'] ?? json['days_in_debt']),
+        debtKopeks: _toInt(json['debtKopeks'] ?? json['debt_kopeks']),
       );
 }
 
@@ -274,14 +332,18 @@ class OverdueCheckReport {
   });
 
   factory OverdueCheckReport.fromJson(Map<String, dynamic> json) {
-    List<OverdueReportItem> parseList(dynamic raw) => (raw as List? ?? [])
-        .map((e) => OverdueReportItem.fromJson(Map<String, dynamic>.from(e)))
-        .toList();
+    List<OverdueReportItem> parseList(dynamic raw) {
+      if (raw is! List) return const [];
+      return raw
+          .whereType()
+          .map((e) => OverdueReportItem.fromJson(Map<String, dynamic>.from(e)))
+          .toList();
+    }
 
     return OverdueCheckReport(
       dryRun: json['dryRun'] == true,
       skippedDueToLock: json['skippedDueToLock'] == true,
-      evaluatedCount: (json['evaluatedCount'] as num? ?? 0).toInt(),
+      evaluatedCount: _toInt(json['evaluatedCount']),
       warned: parseList(json['warned']),
       cashBlocked: parseList(json['cashBlocked']),
       accountSuspended: parseList(json['accountSuspended']),

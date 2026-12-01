@@ -51,8 +51,17 @@ class _JobListScreenState extends ConsumerState<JobListScreen> {
     }
   }
 
+  Future<void> _safeRefresh(String? activeStatus) async {
+    ref.invalidate(jobsListProvider(activeStatus));
+    try {
+      await ref.read(jobsListProvider(activeStatus).future);
+    } catch (_) {
+      // Error UI is handled by jobsAsync.when
+    }
+  }
+
   String _getScreenTitle() {
-    switch (widget.effectiveStatus) {
+    switch (widget.effectiveStatus?.trim().toUpperCase()) {
       case 'SLA_BREACHED':
         return 'Просрочка SLA (15м+)';
       case 'PENDING':
@@ -100,10 +109,18 @@ class _JobListScreenState extends ConsumerState<JobListScreen> {
         elevation: 0,
         leading: IconButton(
           icon: const Icon(LucideIcons.arrow_left, color: Color(0xFF0F172A)),
-          onPressed: () => context.pop(),
+          onPressed: () {
+            if (context.canPop()) {
+              context.pop();
+            } else {
+              context.go(AppRoutes.home);
+            }
+          },
         ),
         title: Text(
           _getScreenTitle(),
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: const TextStyle(
             color: Color(0xFF0F172A),
             fontWeight: FontWeight.bold,
@@ -117,7 +134,7 @@ class _JobListScreenState extends ConsumerState<JobListScreen> {
               color: Color(0xFF0F172A),
             ),
             tooltip: 'Обновить список',
-            onPressed: () => ref.invalidate(jobsListProvider(activeStatus)),
+            onPressed: () => _safeRefresh(activeStatus),
           ),
         ],
       ),
@@ -129,9 +146,21 @@ class _JobListScreenState extends ConsumerState<JobListScreen> {
           final errorMessage = error is ApiException
               ? error.message
               : 'Не удалось загрузить список заказов.';
-          return GlobalErrorWidget(
-            message: errorMessage,
-            onRetry: () => ref.invalidate(jobsListProvider(activeStatus)),
+          return RefreshIndicator(
+            color: const Color(0xFF0F172A),
+            onRefresh: () => _safeRefresh(activeStatus),
+            child: LayoutBuilder(
+              builder: (context, constraints) => SingleChildScrollView(
+                physics: const AlwaysScrollableScrollPhysics(),
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(minHeight: constraints.maxHeight),
+                  child: GlobalErrorWidget(
+                    message: errorMessage,
+                    onRetry: () => _safeRefresh(activeStatus),
+                  ),
+                ),
+              ),
+            ),
           );
         },
         data: (jobs) {
@@ -141,10 +170,7 @@ class _JobListScreenState extends ConsumerState<JobListScreen> {
 
             return RefreshIndicator(
               color: const Color(0xFF0F172A),
-              onRefresh: () async {
-                ref.invalidate(jobsListProvider(activeStatus));
-                await ref.read(jobsListProvider(activeStatus).future);
-              },
+              onRefresh: () => _safeRefresh(activeStatus),
               child: ListView(
                 physics: const AlwaysScrollableScrollPhysics(),
                 children: [
@@ -177,10 +203,7 @@ class _JobListScreenState extends ConsumerState<JobListScreen> {
 
           return RefreshIndicator(
             color: const Color(0xFF0F172A),
-            onRefresh: () async {
-              ref.invalidate(jobsListProvider(activeStatus));
-              await ref.read(jobsListProvider(activeStatus).future);
-            },
+            onRefresh: () => _safeRefresh(activeStatus),
             child: ListView.separated(
               controller: _scrollController,
               padding: const EdgeInsets.all(16),
@@ -198,9 +221,7 @@ class _JobListScreenState extends ConsumerState<JobListScreen> {
                     ),
                   );
                 }
-
-                final job = jobs[index];
-                return _buildJobCard(context, job);
+                return _buildJobCard(jobs[index]);
               },
             ),
           );
@@ -209,7 +230,7 @@ class _JobListScreenState extends ConsumerState<JobListScreen> {
     );
   }
 
-  Widget _buildJobCard(BuildContext context, JobModel job) {
+  Widget _buildJobCard(JobModel job) {
     final shortId = job.id.length >= 8
         ? job.id.substring(0, 8).toUpperCase()
         : job.id.toUpperCase();
@@ -218,6 +239,7 @@ class _JobListScreenState extends ConsumerState<JobListScreen> {
     final isSlaWarning = job.slaLevel == SlaAlertLevel.warning;
 
     return Container(
+      key: ValueKey<String>(job.id),
       decoration: BoxDecoration(
         borderRadius: BorderRadius.circular(16),
         boxShadow: [
@@ -247,95 +269,104 @@ class _JobListScreenState extends ConsumerState<JobListScreen> {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // Top Row: Status Badge, SLA Live Timer (if unassigned), and Order ID
+                // Top Row: Overflow-safe Wrap for status/SLA/payment badges + Order ID
                 Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
-                        vertical: 4,
-                      ),
-                      decoration: BoxDecoration(
-                        color: _getStatusColor(job.status)
-                            .withValues(alpha: 0.12),
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                      child: Text(
-                        _getStatusText(job.status),
-                        style: TextStyle(
-                          fontSize: 12,
-                          fontWeight: FontWeight.bold,
-                          color: _getStatusColor(job.status),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-
-                    // Live SLA Timer Badge for Unassigned PENDING Jobs
-                    if (job.isWaitingForWorker)
-                      _LiveSlaTimerBadge(createdAt: job.createdAt),
-
-                    // Completion Photos & Payment Badges for COMPLETED Jobs
-                    if (job.status == 'COMPLETED') ...[
-                      Container(
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 4,
-                        ),
-                        decoration: BoxDecoration(
-                          color: job.paymentStatus == 'PAID'
-                              ? Colors.green.shade50
-                              : Colors.amber.shade50,
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Text(
-                          job.paymentStatus == 'PAID'
-                              ? 'Оплачен'
-                              : 'Ждет проверки',
-                          style: TextStyle(
-                            fontSize: 11,
-                            fontWeight: FontWeight.bold,
-                            color: job.paymentStatus == 'PAID'
-                                ? Colors.green.shade800
-                                : Colors.amber.shade900,
-                          ),
-                        ),
-                      ),
-                      if (job.completionPhotos.isNotEmpty) ...[
-                        const SizedBox(width: 6),
-                        Container(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 7,
-                            vertical: 4,
-                          ),
-                          decoration: BoxDecoration(
-                            color: Colors.blue.shade50,
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(
-                                LucideIcons.camera,
-                                size: 12,
-                                color: Colors.blue.shade700,
+                    Expanded(
+                      child: Wrap(
+                        spacing: 6,
+                        runSpacing: 6,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        children: [
+                          Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 10,
+                              vertical: 4,
+                            ),
+                            decoration: BoxDecoration(
+                              color: _getStatusColor(job.status)
+                                  .withValues(alpha: 0.12),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Text(
+                              _getStatusText(job.status),
+                              style: TextStyle(
+                                fontSize: 12,
+                                fontWeight: FontWeight.bold,
+                                color: _getStatusColor(job.status),
                               ),
-                              const SizedBox(width: 4),
-                              Text(
-                                '${job.completionPhotos.length}',
+                            ),
+                          ),
+                          if (job.isWaitingForWorker)
+                            _LiveSlaTimerBadge(
+                              key: ValueKey<String>('sla_${job.id}'),
+                              createdAt: job.createdAt,
+                            ),
+                          if (job.status == 'COMPLETED')
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 8,
+                                vertical: 4,
+                              ),
+                              decoration: BoxDecoration(
+                                color: job.isPaid
+                                    ? Colors.green.shade50
+                                    : Colors.amber.shade50,
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Text(
+                                job.isPaid
+                                    ? (job.isCashJob
+                                          ? 'Наличные ОК'
+                                          : 'Оплачен')
+                                    : (job.paymentStatus == 'CASH_DUE'
+                                          ? 'Ждет наличные'
+                                          : 'Ждет проверки'),
                                 style: TextStyle(
                                   fontSize: 11,
                                   fontWeight: FontWeight.bold,
-                                  color: Colors.blue.shade800,
+                                  color: job.isPaid
+                                      ? Colors.green.shade800
+                                      : Colors.amber.shade900,
                                 ),
                               ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ],
-
-                    const Spacer(),
+                            ),
+                          if (job.status == 'COMPLETED' &&
+                              job.completionPhotos.isNotEmpty)
+                            Container(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 7,
+                                vertical: 4,
+                              ),
+                              decoration: BoxDecoration(
+                                color: Colors.blue.shade50,
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Icon(
+                                    LucideIcons.camera,
+                                    size: 12,
+                                    color: Colors.blue.shade700,
+                                  ),
+                                  const SizedBox(width: 4),
+                                  Text(
+                                    '${job.completionPhotos.length}',
+                                    style: TextStyle(
+                                      fontSize: 11,
+                                      fontWeight: FontWeight.bold,
+                                      color: Colors.blue.shade800,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                        ],
+                      ),
+                    ),
+                    const SizedBox(width: 8),
                     Text(
                       '№ $shortId',
                       style: const TextStyle(
@@ -358,6 +389,8 @@ class _JobListScreenState extends ConsumerState<JobListScreen> {
                         children: [
                           Text(
                             job.categoryName ?? 'Без категории',
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
                             style: const TextStyle(
                               fontSize: 16,
                               fontWeight: FontWeight.bold,
@@ -441,6 +474,7 @@ class _JobListScreenState extends ConsumerState<JobListScreen> {
                     ),
                     if (job.workerName != null &&
                         job.workerName!.trim().isNotEmpty) ...[
+                      const SizedBox(width: 8),
                       const Icon(
                         LucideIcons.hard_hat,
                         size: 14,
@@ -459,8 +493,8 @@ class _JobListScreenState extends ConsumerState<JobListScreen> {
                           ),
                         ),
                       ),
-                      const SizedBox(width: 10),
                     ],
+                    const SizedBox(width: 8),
                     Text(
                       DateFormat('dd.MM HH:mm').format(job.createdAt.toLocal()),
                       style: TextStyle(
@@ -489,6 +523,7 @@ class _JobListScreenState extends ConsumerState<JobListScreen> {
       case 'COMPLETED':
         return Colors.green;
       case 'CANCELLED':
+      case 'REFUSED':
         return Colors.red;
       case 'DISPUTED':
         return Colors.redAccent;
@@ -509,6 +544,8 @@ class _JobListScreenState extends ConsumerState<JobListScreen> {
         return 'Завершен';
       case 'CANCELLED':
         return 'Отменен';
+      case 'REFUSED':
+        return 'Отказ';
       case 'DISPUTED':
         return 'Спор';
       default:
@@ -523,7 +560,7 @@ class _JobListScreenState extends ConsumerState<JobListScreen> {
 class _LiveSlaTimerBadge extends StatefulWidget {
   final DateTime createdAt;
 
-  const _LiveSlaTimerBadge({required this.createdAt});
+  const _LiveSlaTimerBadge({super.key, required this.createdAt});
 
   @override
   State<_LiveSlaTimerBadge> createState() => _LiveSlaTimerBadgeState();
@@ -544,6 +581,14 @@ class _LiveSlaTimerBadgeState extends State<_LiveSlaTimerBadge> {
         });
       }
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant _LiveSlaTimerBadge oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.createdAt != widget.createdAt) {
+      _elapsed = DateTime.now().difference(widget.createdAt.toLocal());
+    }
   }
 
   @override

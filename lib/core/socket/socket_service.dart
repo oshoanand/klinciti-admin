@@ -19,6 +19,7 @@ final socketServiceProvider = Provider<SocketService>((ref) {
 
 class SocketService {
   static const String _envSocketUrl = String.fromEnvironment('SOCKET_URL');
+  static const Set<String> _ephemeralEvents = {'typing', 'stop_typing'};
 
   io.Socket? _socket;
   final FlutterSecureStorage _storage;
@@ -33,6 +34,8 @@ class SocketService {
       StreamController<bool>.broadcast();
 
   String? _currentUserId;
+  String? _activeToken;
+  String _activeRole = 'ADMINISTRATOR';
   bool _isConnecting = false;
   bool _isDisposed = false;
   int _connectionEpoch = 0;
@@ -43,12 +46,23 @@ class SocketService {
 
   void _debugLog(String message) {
     if (kDebugMode) {
-      log(message, name: 'SocketService');
+      log(message, name: 'SocketService[$kAppContext]');
     }
   }
 
-  /// Resolves Socket.io origin from `--dart-define-from-file` (`SOCKET_URL`)
-  /// with fallback to `ApiClient.baseUrl`'s origin. Enforces TLS in release mode.
+  Map<String, dynamic> _buildAuthPayload(
+    String token,
+    String userId,
+    String role,
+  ) {
+    return {
+      'token': token,
+      'userId': userId,
+      'role': role,
+      'appContext': kAppContext,
+    };
+  }
+
   String? _resolveSocketUrl() {
     final raw = _envSocketUrl.trim().isNotEmpty
         ? _envSocketUrl.trim()
@@ -82,18 +96,36 @@ class SocketService {
   bool _isAuthRejection(dynamic err) {
     final msg = err?.toString().toLowerCase() ?? '';
     return msg.contains('401') ||
+        msg.contains('403') ||
         msg.contains('unauthorized') ||
+        msg.contains('forbidden') ||
+        msg.contains('appcontext') ||
+        msg.contains('activerole') ||
         msg.contains('jwt') ||
         msg.contains('invalid token') ||
         msg.contains('expired');
   }
 
-  Future<void> connect(String userId) async {
+  Future<void> connect(String userId, {String role = 'ADMINISTRATOR'}) async {
     final trimmedUserId = userId.trim();
+    final normalizedRole = role.trim().isEmpty
+        ? 'ADMINISTRATOR'
+        : role.trim().toUpperCase();
     if (_isDisposed || trimmedUserId.isEmpty) return;
 
-    // Already connected (or connecting) for this exact user
+    final token = (await _readToken())?.trim();
+    if (_isDisposed) return;
+
+    if (token == null || token.isEmpty) {
+      _debugLog('⚠️ Skipping socket connect: missing JWT token');
+      disconnect();
+      return;
+    }
+
+    // Already connected (or connecting) for this exact user, role, and JWT
     if (_currentUserId == trimmedUserId &&
+        _activeToken == token &&
+        _activeRole == normalizedRole &&
         (_socket?.connected == true || _isConnecting)) {
       return;
     }
@@ -102,30 +134,21 @@ class SocketService {
     _isConnecting = true;
 
     try {
-      // Tear down any existing socket (stale or belonging to a different user)
       if (_socket != null) {
         _teardownSocket();
       }
 
       _currentUserId = trimmedUserId;
-      final token = await _readToken();
-
-      // Abort if disconnect(), dispose(), or a newer connect() ran during await
-      if (_isDisposed || epoch != _connectionEpoch) {
-        return;
-      }
-
-      if (token == null || token.trim().isEmpty) {
-        _debugLog('⚠️ Skipping socket connect: missing JWT token');
-        _currentUserId = null;
-        _emitConnectionState(false);
-        return;
-      }
+      _activeToken = token;
+      _activeRole = normalizedRole;
 
       final socketUrl = _resolveSocketUrl();
-      if (socketUrl == null) {
-        _currentUserId = null;
-        _emitConnectionState(false);
+      if (socketUrl == null || _isDisposed || epoch != _connectionEpoch) {
+        if (epoch == _connectionEpoch) {
+          _currentUserId = null;
+          _activeToken = null;
+          _emitConnectionState(false);
+        }
         return;
       }
 
@@ -137,22 +160,17 @@ class SocketService {
           .setReconnectionAttempts(99999)
           .setReconnectionDelay(1000)
           .setReconnectionDelayMax(30000)
-          .setAuth({
-            'token': token,
-            'userId': trimmedUserId,
-            'role': 'ADMINISTRATOR',
-          })
+          .setExtraHeaders({'X-App-Context': kAppContext})
+          .setAuth(_buildAuthPayload(token, trimmedUserId, normalizedRole))
           .disableAutoConnect()
           .build();
 
-      // Force a fresh Manager per login & add reconnect jitter to avoid VPS storms
       options['forceNew'] = true;
       options['randomizationFactor'] = 0.5;
 
       final socket = io.io(socketUrl, options);
       _socket = socket;
 
-      // Re-attach all registered listeners onto the fresh socket instance
       _listeners.forEach((event, callbacks) {
         for (final callback in callbacks) {
           socket.on(event, callback);
@@ -161,7 +179,9 @@ class SocketService {
 
       socket.onConnect((_) {
         if (epoch != _connectionEpoch) return;
-        _debugLog('✅ Socket Connected to $socketUrl (ID: ${socket.id})');
+        _debugLog(
+          '✅ Socket Connected to $socketUrl (ID: ${socket.id}, role: $_activeRole)',
+        );
         _emitConnectionState(true);
       });
 
@@ -180,22 +200,22 @@ class SocketService {
       socket.onReconnectAttempt((_) async {
         if (_isDisposed || epoch != _connectionEpoch) return;
 
-        final freshToken = await _readToken();
+        final freshToken = (await _readToken())?.trim();
         if (_isDisposed || epoch != _connectionEpoch || _socket == null) return;
 
-        // Stop draining battery if session was cleared while offline
         if (freshToken == null ||
-            freshToken.trim().isEmpty ||
+            freshToken.isEmpty ||
             _currentUserId == null) {
           disconnect();
           return;
         }
 
-        _socket!.auth = {
-          'token': freshToken,
-          'userId': _currentUserId!,
-          'role': 'ADMINISTRATOR',
-        };
+        _activeToken = freshToken;
+        _socket!.auth = _buildAuthPayload(
+          freshToken,
+          _currentUserId!,
+          _activeRole,
+        );
       });
 
       socket.onConnectError((err) {
@@ -203,15 +223,19 @@ class SocketService {
         _debugLog('❌ Socket Connection Error: $err');
         _emitConnectionState(false);
 
-        // Do not infinite-loop on rejected/expired JWT handshakes
         if (_isAuthRejection(err)) {
           _debugLog('🛑 Stopping socket reconnect after auth rejection');
           disconnect();
         }
       });
 
-      socket.onError((err) => _debugLog('❌ Socket Error: $err'));
+      socket.onError((err) {
+        if (epoch != _connectionEpoch) return;
+        _debugLog('❌ Socket Error: $err');
+      });
+
       socket.on('error', (data) {
+        if (epoch != _connectionEpoch) return;
         _debugLog('⚠️ Backend Socket Error Event: $data');
       });
 
@@ -227,12 +251,9 @@ class SocketService {
   void updateAuthToken(String token) {
     final trimmed = token.trim();
     if (trimmed.isEmpty) return;
+    _activeToken = trimmed;
     if (_socket != null && _currentUserId != null) {
-      _socket!.auth = {
-        'token': trimmed,
-        'userId': _currentUserId!,
-        'role': 'ADMINISTRATOR',
-      };
+      _socket!.auth = _buildAuthPayload(trimmed, _currentUserId!, _activeRole);
     }
   }
 
@@ -243,13 +264,11 @@ class SocketService {
     );
     final wasAdded = callbacks.add(callback);
 
-    // Attach immediately if a socket exists and this callback wasn't already bound
     if (wasAdded && _socket != null) {
       _socket!.on(event, callback);
     }
   }
 
-  /// Removes a specific callback if provided, or all listeners for [event] if omitted.
   void stopListening(String event, [SocketEventCallback? callback]) {
     if (callback != null) {
       _listeners[event]?.remove(callback);
@@ -267,6 +286,7 @@ class SocketService {
     if (_socket != null && _socket!.connected) {
       _socket!.emit(event, data);
     } else if (_socket != null) {
+      if (_ephemeralEvents.contains(event)) return;
       _debugLog('⏳ Queuing "$event" while socket reconnects');
       _socket!.emit(event, data);
     } else {
@@ -274,12 +294,12 @@ class SocketService {
     }
   }
 
-  /// Disconnects the active socket on logout while preserving persistent service listeners.
   void disconnect() {
     _connectionEpoch++;
     _isConnecting = false;
     _teardownSocket();
     _currentUserId = null;
+    _activeToken = null;
     _emitConnectionState(false);
     _debugLog('🛑 Socket disconnected.');
   }
@@ -307,6 +327,7 @@ class SocketService {
     _teardownSocket();
     _listeners.clear();
     _currentUserId = null;
+    _activeToken = null;
     _connectionController.close();
   }
 }

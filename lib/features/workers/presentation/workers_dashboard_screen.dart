@@ -3,10 +3,22 @@ import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../core/network/api_exceptions.dart';
+import '../../../core/router/route_names.dart';
+import '../../../shared/widgets/global_error_widget.dart';
 import '../providers/workers_provider.dart';
 
 class WorkersDashboardScreen extends ConsumerWidget {
   const WorkersDashboardScreen({super.key});
+
+  Future<void> _safeRefresh(WidgetRef ref) async {
+    ref.invalidate(workerStatsProvider);
+    try {
+      await ref.read(workerStatsProvider.future);
+    } catch (_) {
+      // Error state is rendered by statsAsync.when
+    }
+  }
 
   Future<void> _navigateToFilteredList(
     BuildContext context,
@@ -14,7 +26,9 @@ class WorkersDashboardScreen extends ConsumerWidget {
     String route,
   ) async {
     await context.push(route);
-    ref.invalidate(workerStatsProvider);
+    if (context.mounted) {
+      ref.invalidate(workerStatsProvider);
+    }
   }
 
   @override
@@ -26,6 +40,8 @@ class WorkersDashboardScreen extends ConsumerWidget {
       appBar: AppBar(
         title: const Text(
           'Управление мастерами',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(
             fontWeight: FontWeight.bold,
             color: Color(0xFF0F172A),
@@ -42,43 +58,41 @@ class WorkersDashboardScreen extends ConsumerWidget {
               color: Color(0xFF0F172A),
             ),
             tooltip: 'Обновить статистику',
-            onPressed: () => ref.invalidate(workerStatsProvider),
+            onPressed: () => _safeRefresh(ref),
           ),
         ],
       ),
-      body: statsAsync.when(
-        loading: () => const Center(
-          child: CircularProgressIndicator(color: Color(0xFF0F172A)),
-        ),
-        error: (err, _) => Center(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              Text('Ошибка загрузки статистики: $err'),
-              const SizedBox(height: 12),
-              OutlinedButton(
-                onPressed: () => ref.invalidate(workerStatsProvider),
-                child: const Text('Повторить'),
-              ),
-            ],
+      body: RefreshIndicator(
+        color: const Color(0xFF0F172A),
+        onRefresh: () => _safeRefresh(ref),
+        child: statsAsync.when(
+          loading: () => const Center(
+            child: CircularProgressIndicator(color: Color(0xFF0F172A)),
           ),
-        ),
-        data: (stats) {
-          return RefreshIndicator(
-            color: const Color(0xFF0F172A),
-            onRefresh: () async {
-              ref.invalidate(workerStatsProvider);
-              await ref.read(workerStatsProvider.future);
-            },
-            child: GridView.count(
+          error: (err, _) => LayoutBuilder(
+            builder: (context, constraints) => SingleChildScrollView(
               physics: const AlwaysScrollableScrollPhysics(),
-              crossAxisCount: 2,
-              padding: const EdgeInsets.all(16),
-              crossAxisSpacing: 16,
-              mainAxisSpacing: 16,
+              child: ConstrainedBox(
+                constraints: BoxConstraints(minHeight: constraints.maxHeight),
+                child: GlobalErrorWidget(
+                  message: ApiException.fromDioException(err).message,
+                  onRetry: () => _safeRefresh(ref),
+                ),
+              ),
+            ),
+          ),
+          data: (stats) {
+            return GridView(
+              physics: const AlwaysScrollableScrollPhysics(),
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 110),
+              gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+                crossAxisCount: 2,
+                crossAxisSpacing: 16,
+                mainAxisSpacing: 16,
+                mainAxisExtent: 162,
+              ),
               children: [
                 _buildGridCard(
-                  context,
                   title: 'Ждут модерации',
                   count: stats['PENDING_MODERATION'] ?? 0,
                   icon: LucideIcons.user_search,
@@ -86,11 +100,10 @@ class WorkersDashboardScreen extends ConsumerWidget {
                   onTap: () => _navigateToFilteredList(
                     context,
                     ref,
-                    '/workers/list?modStatus=PENDING',
+                    '${AppRoutes.workersList}?modStatus=PENDING',
                   ),
                 ),
                 _buildGridCard(
-                  context,
                   title: 'Активные',
                   count: stats['ACTIVE'] ?? 0,
                   icon: LucideIcons.user_check,
@@ -98,11 +111,10 @@ class WorkersDashboardScreen extends ConsumerWidget {
                   onTap: () => _navigateToFilteredList(
                     context,
                     ref,
-                    '/workers/list?authStatus=ACTIVE&modStatus=APPROVED',
+                    '${AppRoutes.workersList}?authStatus=ACTIVE&modStatus=APPROVED',
                   ),
                 ),
                 _buildGridCard(
-                  context,
                   title: 'Заблокированы',
                   count: stats['BLOCKED'] ?? 0,
                   icon: LucideIcons.user_x,
@@ -110,11 +122,10 @@ class WorkersDashboardScreen extends ConsumerWidget {
                   onTap: () => _navigateToFilteredList(
                     context,
                     ref,
-                    '/workers/list?authStatus=BLOCKED',
+                    '${AppRoutes.workersList}?authStatus=BLOCKED',
                   ),
                 ),
                 _buildGridCard(
-                  context,
                   title: 'Отклонены',
                   count: stats['REJECTED'] ?? 0,
                   icon: LucideIcons.ban,
@@ -122,70 +133,79 @@ class WorkersDashboardScreen extends ConsumerWidget {
                   onTap: () => _navigateToFilteredList(
                     context,
                     ref,
-                    '/workers/list?modStatus=REJECTED',
+                    '${AppRoutes.workersList}?modStatus=REJECTED',
                   ),
                 ),
               ],
-            ),
-          );
-        },
+            );
+          },
+        ),
       ),
     );
   }
 
-  Widget _buildGridCard(
-    BuildContext context, {
+  Widget _buildGridCard({
     required String title,
     required int count,
     required IconData icon,
     required Color color,
     required VoidCallback onTap,
   }) {
-    return InkWell(
-      onTap: onTap,
+    return Material(
+      color: Colors.white,
       borderRadius: BorderRadius.circular(16),
-      child: Container(
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(16),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.04),
-              blurRadius: 10,
-              offset: const Offset(0, 4),
-            ),
-          ],
-        ),
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Container(
-              padding: const EdgeInsets.all(10),
-              decoration: BoxDecoration(
-                color: color.withValues(alpha: 0.1),
-                shape: BoxShape.circle,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(16),
+        child: Container(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(16),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.04),
+                blurRadius: 10,
+                offset: const Offset(0, 4),
               ),
-              child: Icon(icon, color: color),
-            ),
-            const Spacer(),
-            Text(
-              count.toString(),
-              style: const TextStyle(
-                fontSize: 28,
-                fontWeight: FontWeight.bold,
-                color: Color(0xFF0F172A),
+            ],
+          ),
+          padding: const EdgeInsets.all(16),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Container(
+                padding: const EdgeInsets.all(10),
+                decoration: BoxDecoration(
+                  color: color.withValues(alpha: 0.1),
+                  shape: BoxShape.circle,
+                ),
+                child: Icon(icon, color: color),
               ),
-            ),
-            const SizedBox(height: 2),
-            Text(
-              title,
-              style: TextStyle(
-                color: Colors.grey.shade600,
-                fontWeight: FontWeight.w500,
+              const Spacer(),
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Text(
+                  count.toString(),
+                  maxLines: 1,
+                  style: const TextStyle(
+                    fontSize: 28,
+                    fontWeight: FontWeight.bold,
+                    color: Color(0xFF0F172A),
+                  ),
+                ),
               ),
-            ),
-          ],
+              const SizedBox(height: 2),
+              Text(
+                title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: Colors.grey.shade600,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

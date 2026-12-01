@@ -1,16 +1,13 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../providers/auth_provider.dart';
-import '../../../core/router/route_names.dart';
 import '../../../core/network/api_exceptions.dart';
+import '../../../core/router/route_names.dart';
+import '../providers/auth_provider.dart';
 
-// ==========================================
-// 1. LOGIN SCREEN
-// ==========================================
 class LoginScreen extends ConsumerStatefulWidget {
   const LoginScreen({super.key});
 
@@ -32,78 +29,84 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
     super.dispose();
   }
 
-  // ==========================================
-  // VALIDATION HELPERS
-  // ==========================================
   String? _validateIdentifier(String? value) {
     if (value == null || value.trim().isEmpty) {
       return 'Поле обязательно для заполнения';
     }
 
     final val = value.trim();
-
-    // Check if it's a valid email format
-    final emailRegex = RegExp(r'^[\w-\.]+@([\w-]+\.)+[\w-]{2,4}$');
-    // Check if it's a phone number: starts with 7 or 8 followed by 10 digits
-    final phoneRegex = RegExp(r'^[78]\d{10}$');
-
-    if (!emailRegex.hasMatch(val) && !phoneRegex.hasMatch(val)) {
-      return 'Введите корректный email или телефон (начинающийся с 7 или 8, 11 цифр)';
+    if (val.contains('@')) {
+      final emailRegex = RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]{2,}$');
+      if (!emailRegex.hasMatch(val)) {
+        return 'Введите корректный email';
+      }
+      return null;
     }
 
+    // Accepts +7 (999)..., 8999..., 7999..., or 10-digit 999...
+    final digits = val.replaceAll(RegExp(r'\D'), '');
+    final isValidPhone =
+        digits.length == 10 ||
+        (digits.length == 11 &&
+            (digits.startsWith('7') || digits.startsWith('8')));
+    if (!isValidPhone) {
+      return 'Введите корректный email или номер телефона РФ';
+    }
     return null;
   }
 
-  String? _validatePassword(String? value) {
+  String? _validateLoginPassword(String? value) {
     if (value == null || value.isEmpty) {
       return 'Введите пароль';
     }
-
-    if (value.length < 8) {
-      return 'Пароль должен содержать минимум 8 символов';
+    if (value.length < 6) {
+      return 'Пароль слишком короткий';
     }
-
-    if (!RegExp(r'[A-Z]').hasMatch(value)) {
-      return 'Пароль должен содержать хотя бы одну заглавную букву';
-    }
-
-    if (!RegExp(r'\d').hasMatch(value)) {
-      return 'Пароль должен содержать хотя бы одну цифру';
-    }
-
     return null;
   }
 
   Future<void> _handleLogin() async {
+    if (_isLoading) return;
+    FocusScope.of(context).unfocus();
     if (!_formKey.currentState!.validate()) return;
+
     setState(() => _isLoading = true);
 
     try {
-      final identifier = _identifierCtrl.text.trim();
-      final success = await ref
-          .read(authControllerProvider)
-          .login(identifier, _passwordCtrl.text);
+      final controller = ref.read(authControllerProvider);
+      final normalizedIdentifier = controller.normalizeIdentifier(
+        _identifierCtrl.text,
+      );
+      final success = await controller.login(
+        normalizedIdentifier,
+        _passwordCtrl.text,
+      );
 
-      if (mounted) {
-        setState(() => _isLoading = false);
-        if (success) {
-          context.go(AppRoutes.home);
-        } else {
-          // Backend returned needsVerification = true
-          context.push('/otp?identifier=$identifier');
-        }
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+
+      if (success) {
+        context.go(AppRoutes.home);
+      } else {
+        final otpUri = Uri(
+          path: '/otp',
+          queryParameters: {
+            'identifier': normalizedIdentifier,
+            'context': 'auth',
+          },
+        );
+        context.push(otpUri.toString());
       }
     } catch (e) {
-      if (mounted) {
-        setState(() => _isLoading = false);
-        final errorMessage = e is ApiException ? e.message : 'Ошибка входа';
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(errorMessage),
-            backgroundColor: Colors.red.shade800,
-          ),
-        );
-      }
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      final errorMessage = e is ApiException ? e.message : 'Ошибка входа';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(errorMessage),
+          backgroundColor: Colors.red.shade800,
+        ),
+      );
     }
   }
 
@@ -119,6 +122,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
         body: SafeArea(
           child: Center(
             child: SingleChildScrollView(
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
               padding: const EdgeInsets.symmetric(
                 horizontal: 24.0,
                 vertical: 16.0,
@@ -129,7 +133,6 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                   mainAxisAlignment: MainAxisAlignment.center,
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    // Brand Icon Header
                     Center(
                       child: Container(
                         width: 80,
@@ -139,7 +142,8 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                           borderRadius: BorderRadius.circular(24),
                           boxShadow: [
                             BoxShadow(
-                              color: const Color(0xFF0F172A).withOpacity(0.2),
+                              color: const Color(0xFF0F172A)
+                                  .withValues(alpha: 0.2),
                               blurRadius: 16,
                               offset: const Offset(0, 8),
                             ),
@@ -175,12 +179,15 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                     ),
                     const SizedBox(height: 40),
 
-                    // Identifier Field (Email or Phone)
                     TextFormField(
                       controller: _identifierCtrl,
                       keyboardType: TextInputType.emailAddress,
+                      textInputAction: TextInputAction.next,
+                      autofillHints: const [AutofillHints.username],
                       decoration: InputDecoration(
-                        labelText: 'Email или Телефон (7/8...)',
+                        labelText: 'Email или телефон',
+                        hintText: 'admin@eventomir.ru или +7...',
+                        errorMaxLines: 2,
                         prefixIcon: const Icon(
                           LucideIcons.user,
                           color: Color(0xFF64748B),
@@ -211,12 +218,15 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                     ),
                     const SizedBox(height: 20),
 
-                    // Password Field
                     TextFormField(
                       controller: _passwordCtrl,
                       obscureText: _obscurePassword,
+                      textInputAction: TextInputAction.done,
+                      autofillHints: const [AutofillHints.password],
+                      onFieldSubmitted: (_) => _handleLogin(),
                       decoration: InputDecoration(
                         labelText: 'Пароль',
+                        errorMaxLines: 2,
                         prefixIcon: const Icon(
                           LucideIcons.lock,
                           color: Color(0xFF64748B),
@@ -254,15 +264,16 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                           fontWeight: FontWeight.w500,
                         ),
                       ),
-                      validator: _validatePassword,
+                      validator: _validateLoginPassword,
                     ),
                     const SizedBox(height: 8),
 
-                    // Forgot Password Link
                     Align(
                       alignment: Alignment.centerRight,
                       child: TextButton(
-                        onPressed: () => context.push('/forgot-password'),
+                        onPressed: _isLoading
+                            ? null
+                            : () => context.push('/forgot-password'),
                         style: TextButton.styleFrom(
                           foregroundColor: Colors.grey.shade600,
                         ),
@@ -274,7 +285,6 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                     ),
                     const SizedBox(height: 24),
 
-                    // Login Action Button
                     SizedBox(
                       height: 56,
                       child: ElevatedButton(
@@ -305,7 +315,6 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                               ),
                       ),
                     ),
-
                     const SizedBox(height: 16),
                   ],
                 ),

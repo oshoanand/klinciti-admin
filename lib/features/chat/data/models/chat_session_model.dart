@@ -1,3 +1,17 @@
+int _parseInt(dynamic value, {int fallback = 0}) {
+  if (value is int) return value;
+  if (value is num) return value.toInt();
+  if (value is String) return int.tryParse(value.trim()) ?? fallback;
+  return fallback;
+}
+
+String? _cleanString(dynamic value) {
+  if (value == null) return null;
+  final trimmed = value.toString().trim();
+  if (trimmed.isEmpty || trimmed.toLowerCase() == 'null') return null;
+  return trimmed;
+}
+
 class ChatSessionModel {
   final String id;
   final String partnerId;
@@ -13,7 +27,7 @@ class ChatSessionModel {
   final String? lastSeen;
   final bool isTyping;
 
-  ChatSessionModel({
+  const ChatSessionModel({
     required this.id,
     required this.partnerId,
     required this.status,
@@ -29,22 +43,26 @@ class ChatSessionModel {
 
   factory ChatSessionModel.fromJson(Map<String, dynamic> json) {
     return ChatSessionModel(
-      id: json['id'].toString(),
-      partnerId: json['partnerId'].toString(),
-      status: json['status'] ?? 'OPEN',
-      updatedAt: json['updatedAt'] ?? DateTime.now().toIso8601String(),
-      unreadCount: json['unreadCount'] ?? 0,
-      lastMessage: json['lastMessage'],
-
-      // Parse the dynamically joined partner details
-      partnerName: json['partnerName']?.toString(),
-      partnerAvatar:
-          json['partnerAvatar']?.toString() ?? json['partnerImage']?.toString(),
-
-      // Parse real-time presence from Redis
-      isOnline: json['isOnline'] ?? false,
-      lastSeen: json['lastSeen']?.toString(),
-      isTyping: false, // Never comes from JSON
+      id: (json['id'] ?? '').toString().trim(),
+      partnerId: (json['partnerId'] ?? json['partner_id'] ?? '')
+          .toString()
+          .trim(),
+      status: (_cleanString(json['status']) ?? 'OPEN').toUpperCase(),
+      updatedAt:
+          _cleanString(json['updatedAt'] ?? json['updated_at']) ??
+          DateTime.now().toUtc().toIso8601String(),
+      unreadCount: _parseInt(json['unreadCount'] ?? json['unread_count']),
+      lastMessage: _cleanString(json['lastMessage'] ?? json['last_message']),
+      partnerName: _cleanString(json['partnerName'] ?? json['partner_name']),
+      partnerAvatar: _cleanString(
+        json['partnerAvatar'] ??
+            json['partner_avatar'] ??
+            json['partnerImage'] ??
+            json['partner_image'],
+      ),
+      isOnline: json['isOnline'] == true || json['is_online'] == true,
+      lastSeen: _cleanString(json['lastSeen'] ?? json['last_seen']),
+      isTyping: false,
     );
   }
 
@@ -59,7 +77,8 @@ class ChatSessionModel {
     String? partnerAvatar,
     bool? isOnline,
     String? lastSeen,
-    bool? isTyping, // ✅ Add to copyWith
+    bool clearLastSeen = false,
+    bool? isTyping,
   }) {
     return ChatSessionModel(
       id: id ?? this.id,
@@ -71,8 +90,8 @@ class ChatSessionModel {
       partnerName: partnerName ?? this.partnerName,
       partnerAvatar: partnerAvatar ?? this.partnerAvatar,
       isOnline: isOnline ?? this.isOnline,
-      lastSeen: lastSeen ?? this.lastSeen,
-      isTyping: isTyping ?? this.isTyping, // ✅ Apply it
+      lastSeen: clearLastSeen ? null : (lastSeen ?? this.lastSeen),
+      isTyping: isTyping ?? this.isTyping,
     );
   }
 }

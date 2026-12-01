@@ -3,11 +3,22 @@ import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../../core/network/api_exceptions.dart';
 import '../../../core/router/route_names.dart';
+import '../../../shared/widgets/global_error_widget.dart';
 import '../providers/job_provider.dart';
 
 class JobDashboardScreen extends ConsumerWidget {
   const JobDashboardScreen({super.key});
+
+  Future<void> _safeRefresh(WidgetRef ref) async {
+    ref.invalidate(jobStatsProvider);
+    try {
+      await ref.read(jobStatsProvider.future);
+    } catch (_) {
+      // Error UI is rendered by statsAsync.when
+    }
+  }
 
   Future<void> _openJobList(
     BuildContext context,
@@ -18,7 +29,9 @@ class JobDashboardScreen extends ConsumerWidget {
         ? '${AppRoutes.jobList}?status=$status'
         : AppRoutes.jobList;
     await context.push(uri);
-    ref.invalidate(jobStatsProvider);
+    if (context.mounted) {
+      ref.invalidate(jobStatsProvider);
+    }
   }
 
   @override
@@ -29,7 +42,9 @@ class JobDashboardScreen extends ConsumerWidget {
       backgroundColor: const Color(0xFFF8FAFC),
       appBar: AppBar(
         title: const Text(
-          'Управление заказами',
+          'Заказы',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(
             fontWeight: FontWeight.bold,
             color: Color(0xFF0F172A),
@@ -41,8 +56,11 @@ class JobDashboardScreen extends ConsumerWidget {
         actions: [
           TextButton.icon(
             onPressed: () => _openJobList(context, ref),
-            icon: const Icon(LucideIcons.list, size: 18),
+            icon: const Icon(LucideIcons.list, size: 17),
             label: const Text('Все заказы'),
+            style: TextButton.styleFrom(
+              padding: const EdgeInsets.symmetric(horizontal: 10),
+            ),
           ),
           IconButton(
             icon: const Icon(
@@ -51,52 +69,35 @@ class JobDashboardScreen extends ConsumerWidget {
               color: Color(0xFF0F172A),
             ),
             tooltip: 'Обновить статистику',
-            onPressed: () => ref.invalidate(jobStatsProvider),
+            onPressed: () => _safeRefresh(ref),
           ),
         ],
       ),
-      body: statsAsync.when(
-        loading: () => const Center(
-          child: CircularProgressIndicator(color: Color(0xFF0F172A)),
-        ),
-        error: (err, _) => Center(
-          child: Padding(
-            padding: const EdgeInsets.all(24.0),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Icon(
-                  LucideIcons.circle_exclamation_point,
-                  color: Colors.red,
-                  size: 40,
+      body: RefreshIndicator(
+        color: const Color(0xFF0F172A),
+        onRefresh: () => _safeRefresh(ref),
+        child: statsAsync.when(
+          loading: () => const Center(
+            child: CircularProgressIndicator(color: Color(0xFF0F172A)),
+          ),
+          error: (err, _) => LayoutBuilder(
+            builder: (context, constraints) => SingleChildScrollView(
+              physics: const AlwaysScrollableScrollPhysics(),
+              child: ConstrainedBox(
+                constraints: BoxConstraints(minHeight: constraints.maxHeight),
+                child: GlobalErrorWidget(
+                  message: ApiException.fromDioException(err).message,
+                  onRetry: () => _safeRefresh(ref),
                 ),
-                const SizedBox(height: 12),
-                Text(
-                  'Ошибка загрузки статистики: $err',
-                  textAlign: TextAlign.center,
-                ),
-                const SizedBox(height: 12),
-                OutlinedButton(
-                  onPressed: () => ref.invalidate(jobStatsProvider),
-                  child: const Text('Повторить'),
-                ),
-              ],
+              ),
             ),
           ),
-        ),
-        data: (stats) {
-          final int slaBreachedCount = stats['SLA_BREACHED'] ?? 0;
+          data: (stats) {
+            final int slaBreachedCount = stats['SLA_BREACHED'] ?? 0;
 
-          return RefreshIndicator(
-            color: const Color(0xFF0F172A),
-            onRefresh: () async {
-              ref.invalidate(jobStatsProvider);
-              await ref.read(jobStatsProvider.future);
-            },
-            child: CustomScrollView(
+            return CustomScrollView(
               physics: const AlwaysScrollableScrollPhysics(),
               slivers: [
-                // 1. URGENT SLA BREACH ALERT BANNER (Shown when SLA_BREACHED > 0)
                 if (slaBreachedCount > 0)
                   SliverToBoxAdapter(
                     child: Padding(
@@ -109,17 +110,18 @@ class JobDashboardScreen extends ConsumerWidget {
                     ),
                   ),
 
-                // 2. MAIN STATUS GRID
                 SliverPadding(
-                  padding: const EdgeInsets.all(16),
-                  sliver: SliverGrid.count(
-                    crossAxisCount: 2,
-                    crossAxisSpacing: 14,
-                    mainAxisSpacing: 14,
-                    childAspectRatio: 1.12,
-                    children: [
+                  padding: const EdgeInsets.fromLTRB(16, 16, 16, 110),
+                  sliver: SliverGrid(
+                    gridDelegate:
+                        const SliverGridDelegateWithFixedCrossAxisCount(
+                          crossAxisCount: 2,
+                          crossAxisSpacing: 14,
+                          mainAxisSpacing: 14,
+                          mainAxisExtent: 146,
+                        ),
+                    delegate: SliverChildListDelegate([
                       _buildGridCard(
-                        context,
                         title: 'Просрочка SLA (15м+)',
                         subtitle: 'Без исполнителя',
                         count: slaBreachedCount,
@@ -132,7 +134,6 @@ class JobDashboardScreen extends ConsumerWidget {
                             _openJobList(context, ref, status: 'SLA_BREACHED'),
                       ),
                       _buildGridCard(
-                        context,
                         title: 'Поиск мастера',
                         subtitle: 'Новые заявки',
                         count: stats['PENDING'] ?? 0,
@@ -142,7 +143,6 @@ class JobDashboardScreen extends ConsumerWidget {
                             _openJobList(context, ref, status: 'PENDING'),
                       ),
                       _buildGridCard(
-                        context,
                         title: 'Мастер назначен',
                         subtitle: 'Приняты в работу',
                         count: stats['ACCEPTED'] ?? 0,
@@ -152,7 +152,6 @@ class JobDashboardScreen extends ConsumerWidget {
                             _openJobList(context, ref, status: 'ACCEPTED'),
                       ),
                       _buildGridCard(
-                        context,
                         title: 'Выполняются',
                         subtitle: 'В процессе',
                         count: stats['ONGOING'] ?? 0,
@@ -162,7 +161,6 @@ class JobDashboardScreen extends ConsumerWidget {
                             _openJobList(context, ref, status: 'ONGOING'),
                       ),
                       _buildGridCard(
-                        context,
                         title: 'Проверка и оплата',
                         subtitle: 'Ждут проверки фото',
                         count: stats['PAYMENT_PENDING'] ?? 0,
@@ -175,7 +173,6 @@ class JobDashboardScreen extends ConsumerWidget {
                         ),
                       ),
                       _buildGridCard(
-                        context,
                         title: 'Оплачены (PAID)',
                         subtitle: 'Полностью закрыты',
                         count: stats['PAID'] ?? 0,
@@ -184,7 +181,6 @@ class JobDashboardScreen extends ConsumerWidget {
                         onTap: () => _openJobList(context, ref, status: 'PAID'),
                       ),
                       _buildGridCard(
-                        context,
                         title: 'Споры',
                         subtitle: 'Требуют арбитража',
                         count: stats['DISPUTED'] ?? 0,
@@ -195,7 +191,6 @@ class JobDashboardScreen extends ConsumerWidget {
                             _openJobList(context, ref, status: 'DISPUTED'),
                       ),
                       _buildGridCard(
-                        context,
                         title: 'Отменены',
                         subtitle: 'Отмена / отказ',
                         count: stats['CANCELLED'] ?? 0,
@@ -204,13 +199,13 @@ class JobDashboardScreen extends ConsumerWidget {
                         onTap: () =>
                             _openJobList(context, ref, status: 'CANCELLED'),
                       ),
-                    ],
+                    ]),
                   ),
                 ),
               ],
-            ),
-          );
-        },
+            );
+          },
+        ),
       ),
     );
   }
@@ -282,8 +277,7 @@ class JobDashboardScreen extends ConsumerWidget {
     );
   }
 
-  Widget _buildGridCard(
-    BuildContext context, {
+  Widget _buildGridCard({
     required String title,
     required String subtitle,
     required int count,
@@ -292,68 +286,80 @@ class JobDashboardScreen extends ConsumerWidget {
     required VoidCallback onTap,
     bool highlightBorder = false,
   }) {
-    return InkWell(
-      onTap: onTap,
+    return Material(
+      color: Colors.white,
       borderRadius: BorderRadius.circular(16),
-      child: Container(
-        decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(16),
-          border: highlightBorder
-              ? Border.all(color: color.withValues(alpha: 0.6), width: 1.5)
-              : Border.all(color: Colors.grey.shade100),
-          boxShadow: [
-            BoxShadow(
-              color: Colors.black.withValues(alpha: 0.04),
-              blurRadius: 10,
-              offset: const Offset(0, 4),
-            ),
-          ],
-        ),
-        padding: const EdgeInsets.all(15),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Container(
-                  padding: const EdgeInsets.all(9),
-                  decoration: BoxDecoration(
-                    color: color.withValues(alpha: 0.12),
-                    shape: BoxShape.circle,
-                  ),
-                  child: Icon(icon, color: color, size: 20),
-                ),
-                Text(
-                  count.toString(),
-                  style: TextStyle(
-                    fontSize: 26,
-                    fontWeight: FontWeight.bold,
-                    color: highlightBorder ? color : const Color(0xFF0F172A),
-                  ),
-                ),
-              ],
-            ),
-            const Spacer(),
-            Text(
-              title,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(
-                color: Color(0xFF0F172A),
-                fontWeight: FontWeight.bold,
-                fontSize: 14,
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(16),
+        child: Container(
+          decoration: BoxDecoration(
+            borderRadius: BorderRadius.circular(16),
+            border: highlightBorder
+                ? Border.all(color: color.withValues(alpha: 0.6), width: 1.5)
+                : Border.all(color: Colors.grey.shade100),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.04),
+                blurRadius: 10,
+                offset: const Offset(0, 4),
               ),
-            ),
-            const SizedBox(height: 2),
-            Text(
-              subtitle,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(color: Colors.grey.shade500, fontSize: 12),
-            ),
-          ],
+            ],
+          ),
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(9),
+                    decoration: BoxDecoration(
+                      color: color.withValues(alpha: 0.12),
+                      shape: BoxShape.circle,
+                    ),
+                    child: Icon(icon, color: color, size: 20),
+                  ),
+                  const SizedBox(width: 8),
+                  Flexible(
+                    child: FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        count.toString(),
+                        maxLines: 1,
+                        style: TextStyle(
+                          fontSize: 26,
+                          fontWeight: FontWeight.bold,
+                          color: highlightBorder
+                              ? color
+                              : const Color(0xFF0F172A),
+                        ),
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+              const Spacer(),
+              Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  color: Color(0xFF0F172A),
+                  fontWeight: FontWeight.bold,
+                  fontSize: 14,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                subtitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: Colors.grey.shade500, fontSize: 12),
+              ),
+            ],
+          ),
         ),
       ),
     );

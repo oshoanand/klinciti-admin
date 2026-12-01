@@ -1,13 +1,17 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
+import 'package:intl/intl.dart';
 
 import '../../../core/network/api_exceptions.dart';
+import '../../../core/router/route_names.dart';
+import '../../auth/providers/auth_provider.dart';
 import '../models/cash_control_models.dart';
 import '../providers/admin_cash_control_provider.dart';
-import 'admin_cash_settings_screen.dart';
 
 class AdminCashMonitorScreen extends ConsumerStatefulWidget {
   const AdminCashMonitorScreen({super.key});
@@ -22,6 +26,7 @@ class _AdminCashMonitorScreenState extends ConsumerState<AdminCashMonitorScreen>
   late final TabController _tabCtrl;
   final _searchCtrl = TextEditingController();
   Timer? _searchDebounce;
+  bool _isSendingGlobalReminder = false;
 
   @override
   void initState() {
@@ -50,415 +55,126 @@ class _AdminCashMonitorScreenState extends ConsumerState<AdminCashMonitorScreen>
   void _onSearchChanged(String value) {
     _searchDebounce?.cancel();
     _searchDebounce = Timer(const Duration(milliseconds: 350), () {
-      ref.read(adminCashMonitorProvider.notifier).loadOverview(search: value);
+      if (mounted) {
+        ref.read(adminCashMonitorProvider.notifier).loadOverview(search: value);
+      }
     });
   }
 
-  // ==========================================================================
-  // BOTTOM SHEETS & DIALOGS
-  // ==========================================================================
+  Future<void> _confirmAndRemindAllOverdue() async {
+    if (_isSendingGlobalReminder) return;
+
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Отправить напоминания?'),
+        content: const Text(
+          'Всем исполнителям с просроченной комиссией будет отправлено FCM-напоминание (с учетом лимита паузы).',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFF0F172A),
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Отправить'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true || !mounted) return;
+
+    setState(() => _isSendingGlobalReminder = true);
+    try {
+      final msg = await ref
+          .read(adminCashMonitorProvider.notifier)
+          .remindAllOverdue();
+      _showSnack(msg);
+    } catch (e) {
+      _showSnack(ApiException.fromDioException(e).message, isError: true);
+    } finally {
+      if (mounted) setState(() => _isSendingGlobalReminder = false);
+    }
+  }
+
+  Future<void> _confirmAndUnsuspend(WorkerCashItem worker) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Разблокировать аккаунт?'),
+        content: Text(
+          'Аккаунт «${worker.name}» будет разблокирован с предоставлением льготного периода на погашение долга.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Отмена'),
+          ),
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFF0D9488),
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Разблокировать'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true || !mounted) return;
+
+    try {
+      final msg = await ref
+          .read(adminCashMonitorProvider.notifier)
+          .unsuspendWorker(workerId: worker.workerId, grantGracePeriod: true);
+      _showSnack(msg);
+    } catch (e) {
+      _showSnack(ApiException.fromDioException(e).message, isError: true);
+    }
+  }
 
   Future<void> _showSettleSheet(WorkerCashItem worker) async {
-    final amountCtrl = TextEditingController(
-      text: worker.dueKopeks > 0
-          ? (worker.dueKopeks / 100).toStringAsFixed(2)
-          : '',
-    );
-    final refCtrl = TextEditingController(
-      text: 'CASH-${DateTime.now().millisecondsSinceEpoch % 1000000}',
-    );
-    final noteCtrl = TextEditingController();
-    String channel = 'CASH_HANDOVER';
-    bool submitting = false;
-
-    await showModalBottomSheet<void>(
+    final msg = await showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.white,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setModalState) => Padding(
-          padding: EdgeInsets.fromLTRB(
-            20,
-            20,
-            20,
-            MediaQuery.viewInsetsOf(ctx).bottom + 24,
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(
-                'Принять оплату • ${worker.name}',
-                style: const TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                'Текущий долг: ${formatKopeksRub(worker.dueKopeks)}',
-                style: const TextStyle(color: Color(0xFF64748B), fontSize: 13),
-              ),
-              const SizedBox(height: 16),
-              TextField(
-                controller: amountCtrl,
-                keyboardType: const TextInputType.numberWithOptions(
-                  decimal: true,
-                ),
-                decoration: const InputDecoration(
-                  labelText: 'Сумма (₽)',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 12),
-              SegmentedButton<String>(
-                segments: const [
-                  ButtonSegment(value: 'CASH_HANDOVER', label: Text('Нал')),
-                  ButtonSegment(value: 'SBP', label: Text('СБП')),
-                  ButtonSegment(value: 'BANK_TRANSFER', label: Text('Банк')),
-                ],
-                selected: {channel},
-                onSelectionChanged: (sel) =>
-                    setModalState(() => channel = sel.first),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: refCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Номер платежа / квитанции (идемпотентность)',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: noteCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Комментарий (опционально)',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 18),
-              FilledButton(
-                onPressed: submitting
-                    ? null
-                    : () async {
-                        final amount = double.tryParse(
-                          amountCtrl.text.replaceAll(',', '.').trim(),
-                        );
-                        if (amount == null || amount <= 0) {
-                          _showSnack('Введите корректную сумму', isError: true);
-                          return;
-                        }
-                        if (refCtrl.text.trim().length < 3) {
-                          _showSnack(
-                            'Укажите номер платежа (минимум 3 символа)',
-                            isError: true,
-                          );
-                          return;
-                        }
-
-                        setModalState(() => submitting = true);
-                        try {
-                          final msg = await ref
-                              .read(adminCashMonitorProvider.notifier)
-                              .settleDebt(
-                                workerId: worker.workerId,
-                                amountRub: amount,
-                                reference: refCtrl.text,
-                                paymentChannel: channel,
-                                note: noteCtrl.text,
-                              );
-                          if (ctx.mounted) Navigator.pop(ctx);
-                          _showSnack(msg);
-                        } catch (e) {
-                          setModalState(() => submitting = false);
-                          _showSnack(
-                            ApiException.fromDioException(e).message,
-                            isError: true,
-                          );
-                        }
-                      },
-                style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFF0F172A),
-                  padding: const EdgeInsets.symmetric(vertical: 14),
-                ),
-                child: submitting
-                    ? const SizedBox(
-                        width: 20,
-                        height: 20,
-                        child: CircularProgressIndicator(
-                          color: Colors.white,
-                          strokeWidth: 2,
-                        ),
-                      )
-                    : const Text('Подтвердить зачисление'),
-              ),
-            ],
-          ),
-        ),
-      ),
+      builder: (_) => _SettleDebtSheet(worker: worker),
     );
+    if (msg != null && msg.isNotEmpty) _showSnack(msg);
   }
 
   Future<void> _showAdjustSheet(WorkerCashItem worker) async {
-    final amountCtrl = TextEditingController();
-    final refCtrl = TextEditingController(
-      text: 'ADJ-${DateTime.now().millisecondsSinceEpoch % 1000000}',
-    );
-    final noteCtrl = TextEditingController();
-    bool isCredit = true; // true = reduce debt, false = add debit
-    bool submitting = false;
-
-    await showModalBottomSheet<void>(
+    final msg = await showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.white,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setModalState) => Padding(
-          padding: EdgeInsets.fromLTRB(
-            20,
-            20,
-            20,
-            MediaQuery.viewInsetsOf(ctx).bottom + 24,
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(
-                'Корректировка • ${worker.name}',
-                style: const TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              const SizedBox(height: 14),
-              SegmentedButton<bool>(
-                segments: const [
-                  ButtonSegment(value: true, label: Text('Списать долг (+)')),
-                  ButtonSegment(value: false, label: Text('Начислить (-)')),
-                ],
-                selected: {isCredit},
-                onSelectionChanged: (s) =>
-                    setModalState(() => isCredit = s.first),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: amountCtrl,
-                keyboardType: const TextInputType.numberWithOptions(
-                  decimal: true,
-                ),
-                decoration: const InputDecoration(
-                  labelText: 'Сумма (₽)',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: refCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Референс операции',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: noteCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Причина корректировки (обязательно)',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 18),
-              FilledButton(
-                onPressed: submitting
-                    ? null
-                    : () async {
-                        final raw = double.tryParse(
-                          amountCtrl.text.replaceAll(',', '.').trim(),
-                        );
-                        if (raw == null || raw <= 0) {
-                          _showSnack('Введите сумму больше 0', isError: true);
-                          return;
-                        }
-                        if (noteCtrl.text.trim().length < 3) {
-                          _showSnack(
-                            'Укажите причину (минимум 3 символа)',
-                            isError: true,
-                          );
-                          return;
-                        }
-                        setModalState(() => submitting = true);
-                        try {
-                          final msg = await ref
-                              .read(adminCashMonitorProvider.notifier)
-                              .adjustWallet(
-                                workerId: worker.workerId,
-                                amountRub: isCredit ? raw : -raw,
-                                reference: refCtrl.text,
-                                note: noteCtrl.text,
-                              );
-                          if (ctx.mounted) Navigator.pop(ctx);
-                          _showSnack(msg);
-                        } catch (e) {
-                          setModalState(() => submitting = false);
-                          _showSnack(
-                            ApiException.fromDioException(e).message,
-                            isError: true,
-                          );
-                        }
-                      },
-                style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFF0F172A),
-                  padding: const EdgeInsets.symmetric(vertical: 14),
-                ),
-                child: submitting
-                    ? const SizedBox(
-                        width: 20,
-                        height: 20,
-                        child: CircularProgressIndicator(
-                          color: Colors.white,
-                          strokeWidth: 2,
-                        ),
-                      )
-                    : const Text('Применить корректировку'),
-              ),
-            ],
-          ),
-        ),
-      ),
+      builder: (_) => _AdjustWalletSheet(worker: worker),
     );
+    if (msg != null && msg.isNotEmpty) _showSnack(msg);
   }
 
   Future<void> _showCashPolicySheet(WorkerCashItem worker) async {
-    final limitCtrl = TextEditingController(
-      text: (worker.debtLimitKopeks.abs() / 100).toStringAsFixed(0),
-    );
-    final reasonCtrl = TextEditingController();
-    bool manualBan = worker.manualCashBan;
-    bool resetClock = false;
-    bool submitting = false;
-
-    await showModalBottomSheet<void>(
+    final msg = await showModalBottomSheet<String>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.white,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setModalState) => Padding(
-          padding: EdgeInsets.fromLTRB(
-            20,
-            20,
-            20,
-            MediaQuery.viewInsetsOf(ctx).bottom + 24,
-          ),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(
-                'Политика наличных • ${worker.name}',
-                style: const TextStyle(
-                  fontSize: 18,
-                  fontWeight: FontWeight.bold,
-                ),
-              ),
-              const SizedBox(height: 14),
-              TextField(
-                controller: limitCtrl,
-                keyboardType: TextInputType.number,
-                decoration: const InputDecoration(
-                  labelText: 'Лимит долга (₽, положительное число)',
-                  helperText: 'Например 5000 сохранится как лимит -5000 ₽',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 8),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Ручной запрет наличных'),
-                subtitle: const Text(
-                  'Блокирует прием наличных независимо от баланса',
-                ),
-                value: manualBan,
-                onChanged: (v) => setModalState(() => manualBan = v),
-              ),
-              CheckboxListTile(
-                contentPadding: EdgeInsets.zero,
-                title: const Text('Сбросить счетчик дней просрочки'),
-                subtitle: Text('В долге: ${worker.daysInDebt} дн.'),
-                value: resetClock,
-                onChanged: (v) => setModalState(() => resetClock = v ?? false),
-              ),
-              TextField(
-                controller: reasonCtrl,
-                decoration: const InputDecoration(
-                  labelText: 'Комментарий для исполнителя (опционально)',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-              const SizedBox(height: 16),
-              FilledButton(
-                onPressed: submitting
-                    ? null
-                    : () async {
-                        final parsed = double.tryParse(limitCtrl.text.trim());
-                        if (parsed == null || parsed < 0 || parsed > 100000) {
-                          _showSnack(
-                            'Лимит должен быть от 0 до 100 000 ₽',
-                            isError: true,
-                          );
-                          return;
-                        }
-                        setModalState(() => submitting = true);
-                        try {
-                          final msg = await ref
-                              .read(adminCashMonitorProvider.notifier)
-                              .updateCashPolicy(
-                                workerId: worker.workerId,
-                                debtLimitRub: -parsed,
-                                manualCashBan: manualBan,
-                                resetOverdueClock: resetClock,
-                                reason: reasonCtrl.text,
-                              );
-                          if (ctx.mounted) Navigator.pop(ctx);
-                          _showSnack(msg);
-                        } catch (e) {
-                          setModalState(() => submitting = false);
-                          _showSnack(
-                            ApiException.fromDioException(e).message,
-                            isError: true,
-                          );
-                        }
-                      },
-                style: FilledButton.styleFrom(
-                  backgroundColor: const Color(0xFF0F172A),
-                  padding: const EdgeInsets.symmetric(vertical: 14),
-                ),
-                child: submitting
-                    ? const SizedBox(
-                        width: 20,
-                        height: 20,
-                        child: CircularProgressIndicator(
-                          color: Colors.white,
-                          strokeWidth: 2,
-                        ),
-                      )
-                    : const Text('Сохранить политику'),
-              ),
-            ],
-          ),
-        ),
-      ),
+      builder: (_) => _CashPolicySheet(worker: worker),
     );
+    if (msg != null && msg.isNotEmpty) _showSnack(msg);
   }
 
   Future<void> _showLedgerSheet(WorkerCashItem worker) async {
@@ -480,95 +196,11 @@ class _AdminCashMonitorScreenState extends ConsumerState<AdminCashMonitorScreen>
   }
 
   Future<void> _showResolveDisputeDialog(OpenCashDispute dispute) async {
-    final noteCtrl = TextEditingController();
-    String resolution = 'CONFIRM_PAID';
-    bool submitting = false;
-
-    await showDialog<void>(
+    final msg = await showDialog<String>(
       context: context,
-      builder: (ctx) => StatefulBuilder(
-        builder: (ctx, setDialogState) => AlertDialog(
-          title: Text('Спор #${dispute.id.substring(0, 8)}'),
-          content: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: [
-              Text(
-                'Сумма: ${formatKopeksRub(dispute.totalAmountKopeks)} • Комиссия: ${formatKopeksRub(dispute.platformCommissionKopeks)}',
-                style: const TextStyle(fontSize: 13, color: Color(0xFF475569)),
-              ),
-              if (dispute.reason != null && dispute.reason!.isNotEmpty) ...[
-                const SizedBox(height: 8),
-                Text(
-                  'Причина: ${dispute.reason}',
-                  style: const TextStyle(fontSize: 13),
-                ),
-              ],
-              const SizedBox(height: 14),
-              SegmentedButton<String>(
-                segments: const [
-                  ButtonSegment(
-                    value: 'CONFIRM_PAID',
-                    label: Text('Подтвердить'),
-                  ),
-                  ButtonSegment(
-                    value: 'REVERSE_COMMISSION',
-                    label: Text('Вернуть ком.'),
-                  ),
-                ],
-                selected: {resolution},
-                onSelectionChanged: (s) =>
-                    setDialogState(() => resolution = s.first),
-              ),
-              const SizedBox(height: 12),
-              TextField(
-                controller: noteCtrl,
-                maxLines: 2,
-                decoration: const InputDecoration(
-                  labelText: 'Решение администратора',
-                  border: OutlineInputBorder(),
-                ),
-              ),
-            ],
-          ),
-          actions: [
-            TextButton(
-              onPressed: submitting ? null : () => Navigator.pop(ctx),
-              child: const Text('Отмена'),
-            ),
-            FilledButton(
-              onPressed: submitting
-                  ? null
-                  : () async {
-                      if (noteCtrl.text.trim().length < 3) {
-                        _showSnack('Укажите комментарий', isError: true);
-                        return;
-                      }
-                      setDialogState(() => submitting = true);
-                      try {
-                        final msg = await ref
-                            .read(adminCashMonitorProvider.notifier)
-                            .resolveCashDispute(
-                              jobId: dispute.id,
-                              resolution: resolution,
-                              note: noteCtrl.text,
-                            );
-                        if (ctx.mounted) Navigator.pop(ctx);
-                        _showSnack(msg);
-                      } catch (e) {
-                        setDialogState(() => submitting = false);
-                        _showSnack(
-                          ApiException.fromDioException(e).message,
-                          isError: true,
-                        );
-                      }
-                    },
-              child: const Text('Закрыть спор'),
-            ),
-          ],
-        ),
-      ),
+      builder: (_) => _ResolveDisputeDialog(dispute: dispute),
     );
+    if (msg != null && msg.isNotEmpty) _showSnack(msg);
   }
 
   // ==========================================================================
@@ -579,44 +211,52 @@ class _AdminCashMonitorScreenState extends ConsumerState<AdminCashMonitorScreen>
   Widget build(BuildContext context) {
     final state = ref.watch(adminCashMonitorProvider);
     final notifier = ref.read(adminCashMonitorProvider.notifier);
+    final canManageCashSettings = ref.watch(isSuperAdminProvider);
 
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
       appBar: AppBar(
         backgroundColor: Colors.white,
         surfaceTintColor: Colors.white,
+        leading: IconButton(
+          icon: const Icon(LucideIcons.arrow_left, color: Color(0xFF0F172A)),
+          onPressed: () {
+            if (context.canPop()) {
+              context.pop();
+            } else {
+              context.go(AppRoutes.home);
+            }
+          },
+        ),
         title: const Text(
           'Наличные и комиссии',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: TextStyle(fontWeight: FontWeight.bold, fontSize: 18),
         ),
         actions: [
           IconButton(
             tooltip: 'Напомнить всем должникам',
-            icon: const Icon(LucideIcons.bell_ring),
-            onPressed: () async {
-              try {
-                final msg = await notifier.remindAllOverdue();
-                _showSnack(msg);
-              } catch (e) {
-                _showSnack(
-                  ApiException.fromDioException(e).message,
-                  isError: true,
-                );
-              }
-            },
+            icon: _isSendingGlobalReminder
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(LucideIcons.bell_ring),
+            onPressed: _isSendingGlobalReminder
+                ? null
+                : _confirmAndRemindAllOverdue,
           ),
-          IconButton(
-            tooltip: 'Настройки комиссий и блокировок',
-            icon: const Icon(LucideIcons.settings_2),
-            onPressed: () async {
-              await Navigator.of(context).push(
-                MaterialPageRoute(
-                  builder: (_) => const AdminCashSettingsScreen(),
-                ),
-              );
-              if (mounted) notifier.loadOverview();
-            },
-          ),
+          if (canManageCashSettings)
+            IconButton(
+              tooltip: 'Настройки комиссий и блокировок',
+              icon: const Icon(LucideIcons.settings_2),
+              onPressed: () async {
+                await context.push(AppRoutes.cashSettings);
+                if (mounted) notifier.loadOverview();
+              },
+            ),
         ],
         bottom: TabBar(
           controller: _tabCtrl,
@@ -635,6 +275,7 @@ class _AdminCashMonitorScreenState extends ConsumerState<AdminCashMonitorScreen>
           RefreshIndicator(
             onRefresh: () => notifier.loadOverview(),
             child: ListView(
+              physics: const AlwaysScrollableScrollPhysics(),
               padding: const EdgeInsets.all(16),
               children: [
                 if (state.settings != null && !state.settings!.cashEnabled)
@@ -720,6 +361,15 @@ class _AdminCashMonitorScreenState extends ConsumerState<AdminCashMonitorScreen>
                   decoration: InputDecoration(
                     hintText: 'Поиск по имени или телефону...',
                     prefixIcon: const Icon(LucideIcons.search, size: 18),
+                    suffixIcon: _searchCtrl.text.isNotEmpty
+                        ? IconButton(
+                            icon: const Icon(LucideIcons.x, size: 16),
+                            onPressed: () {
+                              _searchCtrl.clear();
+                              notifier.loadOverview(search: '');
+                            },
+                          )
+                        : null,
                     filled: true,
                     fillColor: Colors.white,
                     contentPadding: const EdgeInsets.symmetric(vertical: 12),
@@ -770,7 +420,24 @@ class _AdminCashMonitorScreenState extends ConsumerState<AdminCashMonitorScreen>
                     child: Center(child: CircularProgressIndicator()),
                   )
                 else if (state.error != null)
-                  Center(child: Text(state.error!))
+                  Padding(
+                    padding: const EdgeInsets.all(24),
+                    child: Column(
+                      children: [
+                        Text(
+                          state.error!,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: Color(0xFFDC2626)),
+                        ),
+                        const SizedBox(height: 12),
+                        OutlinedButton.icon(
+                          onPressed: () => notifier.loadOverview(),
+                          icon: const Icon(LucideIcons.refresh_cw, size: 16),
+                          label: const Text('Повторить'),
+                        ),
+                      ],
+                    ),
+                  )
                 else if (state.debtors.isEmpty)
                   const Padding(
                     padding: EdgeInsets.all(32),
@@ -792,6 +459,7 @@ class _AdminCashMonitorScreenState extends ConsumerState<AdminCashMonitorScreen>
             onRefresh: () => notifier.loadOverview(),
             child: state.openDisputes.isEmpty
                 ? ListView(
+                    physics: const AlwaysScrollableScrollPhysics(),
                     children: const [
                       SizedBox(height: 80),
                       Center(
@@ -803,6 +471,7 @@ class _AdminCashMonitorScreenState extends ConsumerState<AdminCashMonitorScreen>
                     ],
                   )
                 : ListView.builder(
+                    physics: const AlwaysScrollableScrollPhysics(),
                     padding: const EdgeInsets.all(16),
                     itemCount: state.openDisputes.length,
                     itemBuilder: (_, i) {
@@ -815,25 +484,78 @@ class _AdminCashMonitorScreenState extends ConsumerState<AdminCashMonitorScreen>
                           borderRadius: BorderRadius.circular(16),
                           side: const BorderSide(color: Color(0xFFFED7AA)),
                         ),
-                        child: ListTile(
-                          contentPadding: const EdgeInsets.all(14),
-                          title: Text(
-                            'Заказ #${d.id.substring(0, 8)} • ${formatKopeksRub(d.totalAmountKopeks)}',
-                            style: const TextStyle(fontWeight: FontWeight.bold),
-                          ),
-                          subtitle: Padding(
-                            padding: const EdgeInsets.only(top: 6),
-                            child: Text(
-                              'Комиссия: ${formatKopeksRub(d.platformCommissionKopeks)}\n${d.reason ?? 'Без комментария'}',
-                              style: const TextStyle(fontSize: 12.5),
-                            ),
-                          ),
-                          trailing: FilledButton(
-                            onPressed: () => _showResolveDisputeDialog(d),
-                            style: FilledButton.styleFrom(
-                              backgroundColor: const Color(0xFFE0780F),
-                            ),
-                            child: const Text('Решить'),
+                        child: Padding(
+                          padding: const EdgeInsets.all(14),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: Text(
+                                      'Заказ #${d.shortId}',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 15,
+                                      ),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  Text(
+                                    formatKopeksRub(d.totalAmountKopeks),
+                                    style: const TextStyle(
+                                      fontWeight: FontWeight.w800,
+                                      color: Color(0xFF0F172A),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                              const SizedBox(height: 6),
+                              Text(
+                                'Комиссия: ${formatKopeksRub(d.platformCommissionKopeks)}',
+                                style: const TextStyle(
+                                  fontSize: 12.5,
+                                  color: Color(0xFF64748B),
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                d.reason ?? 'Без комментария',
+                                style: const TextStyle(
+                                  fontSize: 13,
+                                  color: Color(0xFF334155),
+                                ),
+                              ),
+                              const SizedBox(height: 12),
+                              Row(
+                                children: [
+                                  Expanded(
+                                    child: OutlinedButton(
+                                      onPressed: () => context.push(
+                                        '${AppRoutes.jobDetail}/${d.id}',
+                                      ),
+                                      child: const Text('К заказу'),
+                                    ),
+                                  ),
+                                  const SizedBox(width: 10),
+                                  Expanded(
+                                    child: FilledButton(
+                                      onPressed: () =>
+                                          _showResolveDisputeDialog(d),
+                                      style: FilledButton.styleFrom(
+                                        backgroundColor: const Color(
+                                          0xFFE0780F,
+                                        ),
+                                      ),
+                                      child: const Text('Решить'),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ],
                           ),
                         ),
                       );
@@ -872,6 +594,8 @@ class _AdminCashMonitorScreenState extends ConsumerState<AdminCashMonitorScreen>
                     children: [
                       Text(
                         w.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
                           fontWeight: FontWeight.bold,
                           fontSize: 15,
@@ -880,6 +604,8 @@ class _AdminCashMonitorScreenState extends ConsumerState<AdminCashMonitorScreen>
                       const SizedBox(height: 2),
                       Text(
                         '${w.mobile ?? '—'} • Лимит: ${formatKopeksRub(w.debtLimitKopeks.abs())}',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
                           color: Color(0xFF64748B),
                           fontSize: 12,
@@ -923,7 +649,7 @@ class _AdminCashMonitorScreenState extends ConsumerState<AdminCashMonitorScreen>
                 Text(
                   formatKopeksRub(w.balanceKopeks, signed: true),
                   style: TextStyle(
-                    fontSize: 17,
+                    fontSize: 16.5,
                     fontWeight: FontWeight.w800,
                     color: w.balanceKopeks < 0
                         ? const Color(0xFFDC2626)
@@ -974,18 +700,7 @@ class _AdminCashMonitorScreenState extends ConsumerState<AdminCashMonitorScreen>
                     } else if (action == 'adjust') {
                       await _showAdjustSheet(w);
                     } else if (action == 'unsuspend') {
-                      try {
-                        final msg = await notifier.unsuspendWorker(
-                          workerId: w.workerId,
-                          grantGracePeriod: true,
-                        );
-                        _showSnack(msg);
-                      } catch (e) {
-                        _showSnack(
-                          ApiException.fromDioException(e).message,
-                          isError: true,
-                        );
-                      }
+                      await _confirmAndUnsuspend(w);
                     }
                   },
                   itemBuilder: (_) => [
@@ -1023,6 +738,635 @@ class _AdminCashMonitorScreenState extends ConsumerState<AdminCashMonitorScreen>
   }
 }
 
+// ============================================================================
+// STATEFUL SHEETS & DIALOGS (Properly dispose controllers & scroll safely)
+// ============================================================================
+
+class _SettleDebtSheet extends ConsumerStatefulWidget {
+  final WorkerCashItem worker;
+
+  const _SettleDebtSheet({required this.worker});
+
+  @override
+  ConsumerState<_SettleDebtSheet> createState() => _SettleDebtSheetState();
+}
+
+class _SettleDebtSheetState extends ConsumerState<_SettleDebtSheet> {
+  late final TextEditingController _amountCtrl;
+  late final TextEditingController _refCtrl;
+  final _noteCtrl = TextEditingController();
+  String _channel = 'CASH_HANDOVER';
+  bool _submitting = false;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _amountCtrl = TextEditingController(
+      text: widget.worker.dueKopeks > 0
+          ? (widget.worker.dueKopeks / 100).toStringAsFixed(2)
+          : '',
+    );
+    _refCtrl = TextEditingController(
+      text: 'CASH-${DateTime.now().millisecondsSinceEpoch % 1000000}',
+    );
+  }
+
+  @override
+  void dispose() {
+    _amountCtrl.dispose();
+    _refCtrl.dispose();
+    _noteCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_submitting) return;
+    final amount = double.tryParse(
+      _amountCtrl.text.replaceAll(',', '.').trim(),
+    );
+    if (amount == null || amount <= 0) {
+      setState(() => _errorText = 'Введите корректную сумму больше 0');
+      return;
+    }
+    if (_refCtrl.text.trim().length < 3) {
+      setState(() => _errorText = 'Укажите номер платежа (минимум 3 символа)');
+      return;
+    }
+
+    setState(() {
+      _submitting = true;
+      _errorText = null;
+    });
+
+    try {
+      final msg = await ref
+          .read(adminCashMonitorProvider.notifier)
+          .settleDebt(
+            workerId: widget.worker.workerId,
+            amountRub: amount,
+            reference: _refCtrl.text,
+            paymentChannel: _channel,
+            note: _noteCtrl.text,
+          );
+      if (mounted) Navigator.pop(context, msg);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _errorText = ApiException.fromDioException(e).message;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      top: false,
+      child: SingleChildScrollView(
+        padding: EdgeInsets.fromLTRB(
+          20,
+          20,
+          20,
+          MediaQuery.viewInsetsOf(context).bottom + 24,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'Принять оплату • ${widget.worker.name}',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 4),
+            Text(
+              'Текущий долг: ${formatKopeksRub(widget.worker.dueKopeks)}',
+              style: const TextStyle(color: Color(0xFF64748B), fontSize: 13),
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: _amountCtrl,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+              ),
+              inputFormatters: [
+                FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]')),
+              ],
+              decoration: const InputDecoration(
+                labelText: 'Сумма (₽)',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            SegmentedButton<String>(
+              segments: const [
+                ButtonSegment(value: 'CASH_HANDOVER', label: Text('Нал')),
+                ButtonSegment(value: 'SBP', label: Text('СБП')),
+                ButtonSegment(value: 'BANK_TRANSFER', label: Text('Банк')),
+              ],
+              selected: {_channel},
+              onSelectionChanged: (sel) => setState(() => _channel = sel.first),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _refCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Номер платежа / квитанции',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _noteCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Комментарий (опционально)',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            if (_errorText != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                _errorText!,
+                style: const TextStyle(color: Color(0xFFDC2626), fontSize: 13),
+              ),
+            ],
+            const SizedBox(height: 18),
+            FilledButton(
+              onPressed: _submitting ? null : _submit,
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFF0F172A),
+                padding: const EdgeInsets.symmetric(vertical: 14),
+              ),
+              child: _submitting
+                  ? const SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(
+                        color: Colors.white,
+                        strokeWidth: 2,
+                      ),
+                    )
+                  : const Text('Подтвердить зачисление'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _AdjustWalletSheet extends ConsumerStatefulWidget {
+  final WorkerCashItem worker;
+
+  const _AdjustWalletSheet({required this.worker});
+
+  @override
+  ConsumerState<_AdjustWalletSheet> createState() => _AdjustWalletSheetState();
+}
+
+class _AdjustWalletSheetState extends ConsumerState<_AdjustWalletSheet> {
+  final _amountCtrl = TextEditingController();
+  late final TextEditingController _refCtrl;
+  final _noteCtrl = TextEditingController();
+  bool _isCredit = true;
+  bool _submitting = false;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _refCtrl = TextEditingController(
+      text: 'ADJ-${DateTime.now().millisecondsSinceEpoch % 1000000}',
+    );
+  }
+
+  @override
+  void dispose() {
+    _amountCtrl.dispose();
+    _refCtrl.dispose();
+    _noteCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_submitting) return;
+    final raw = double.tryParse(_amountCtrl.text.replaceAll(',', '.').trim());
+    if (raw == null || raw <= 0) {
+      setState(() => _errorText = 'Введите сумму больше 0');
+      return;
+    }
+    if (_noteCtrl.text.trim().length < 3) {
+      setState(() => _errorText = 'Укажите причину (минимум 3 символа)');
+      return;
+    }
+
+    setState(() {
+      _submitting = true;
+      _errorText = null;
+    });
+
+    try {
+      final msg = await ref
+          .read(adminCashMonitorProvider.notifier)
+          .adjustWallet(
+            workerId: widget.worker.workerId,
+            amountRub: _isCredit ? raw : -raw,
+            reference: _refCtrl.text,
+            note: _noteCtrl.text,
+          );
+      if (mounted) Navigator.pop(context, msg);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _errorText = ApiException.fromDioException(e).message;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      top: false,
+      child: SingleChildScrollView(
+        padding: EdgeInsets.fromLTRB(
+          20,
+          20,
+          20,
+          MediaQuery.viewInsetsOf(context).bottom + 24,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'Корректировка • ${widget.worker.name}',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 14),
+            SegmentedButton<bool>(
+              segments: const [
+                ButtonSegment(value: true, label: Text('Списать (+)')),
+                ButtonSegment(value: false, label: Text('Начислить (-)')),
+              ],
+              selected: {_isCredit},
+              onSelectionChanged: (s) => setState(() => _isCredit = s.first),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _amountCtrl,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+              ),
+              inputFormatters: [
+                FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]')),
+              ],
+              decoration: const InputDecoration(
+                labelText: 'Сумма (₽)',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _refCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Референс операции',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _noteCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Причина корректировки (обязательно)',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            if (_errorText != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                _errorText!,
+                style: const TextStyle(color: Color(0xFFDC2626), fontSize: 13),
+              ),
+            ],
+            const SizedBox(height: 18),
+            FilledButton(
+              onPressed: _submitting ? null : _submit,
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFF0F172A),
+                padding: const EdgeInsets.symmetric(vertical: 14),
+              ),
+              child: _submitting
+                  ? const SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(
+                        color: Colors.white,
+                        strokeWidth: 2,
+                      ),
+                    )
+                  : const Text('Применить корректировку'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _CashPolicySheet extends ConsumerStatefulWidget {
+  final WorkerCashItem worker;
+
+  const _CashPolicySheet({required this.worker});
+
+  @override
+  ConsumerState<_CashPolicySheet> createState() => _CashPolicySheetState();
+}
+
+class _CashPolicySheetState extends ConsumerState<_CashPolicySheet> {
+  late final TextEditingController _limitCtrl;
+  final _reasonCtrl = TextEditingController();
+  late bool _manualBan;
+  bool _resetClock = false;
+  bool _submitting = false;
+  String? _errorText;
+
+  @override
+  void initState() {
+    super.initState();
+    _limitCtrl = TextEditingController(
+      text: (widget.worker.debtLimitKopeks.abs() / 100).toStringAsFixed(0),
+    );
+    _manualBan = widget.worker.manualCashBan;
+  }
+
+  @override
+  void dispose() {
+    _limitCtrl.dispose();
+    _reasonCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_submitting) return;
+    final parsed = double.tryParse(_limitCtrl.text.trim());
+    if (parsed == null || parsed < 0 || parsed > 100000) {
+      setState(() => _errorText = 'Лимит должен быть от 0 до 100 000 ₽');
+      return;
+    }
+
+    setState(() {
+      _submitting = true;
+      _errorText = null;
+    });
+
+    try {
+      final msg = await ref
+          .read(adminCashMonitorProvider.notifier)
+          .updateCashPolicy(
+            workerId: widget.worker.workerId,
+            debtLimitRub: -parsed,
+            manualCashBan: _manualBan,
+            resetOverdueClock: _resetClock,
+            reason: _reasonCtrl.text,
+          );
+      if (mounted) Navigator.pop(context, msg);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _errorText = ApiException.fromDioException(e).message;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return SafeArea(
+      top: false,
+      child: SingleChildScrollView(
+        padding: EdgeInsets.fromLTRB(
+          20,
+          20,
+          20,
+          MediaQuery.viewInsetsOf(context).bottom + 24,
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'Политика наличных • ${widget.worker.name}',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: _limitCtrl,
+              keyboardType: TextInputType.number,
+              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+              decoration: const InputDecoration(
+                labelText: 'Лимит долга (₽, положительное число)',
+                helperText: 'Например 5000 сохранится как лимит -5000 ₽',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 8),
+            SwitchListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Ручной запрет наличных'),
+              subtitle: const Text(
+                'Блокирует прием наличных независимо от баланса',
+              ),
+              value: _manualBan,
+              onChanged: (v) => setState(() => _manualBan = v),
+            ),
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              title: const Text('Сбросить счетчик дней просрочки'),
+              subtitle: Text('В долге: ${widget.worker.daysInDebt} дн.'),
+              value: _resetClock,
+              onChanged: (v) => setState(() => _resetClock = v ?? false),
+            ),
+            TextField(
+              controller: _reasonCtrl,
+              decoration: const InputDecoration(
+                labelText: 'Комментарий для исполнителя (опционально)',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            if (_errorText != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                _errorText!,
+                style: const TextStyle(color: Color(0xFFDC2626), fontSize: 13),
+              ),
+            ],
+            const SizedBox(height: 16),
+            FilledButton(
+              onPressed: _submitting ? null : _submit,
+              style: FilledButton.styleFrom(
+                backgroundColor: const Color(0xFF0F172A),
+                padding: const EdgeInsets.symmetric(vertical: 14),
+              ),
+              child: _submitting
+                  ? const SizedBox(
+                      width: 20,
+                      height: 20,
+                      child: CircularProgressIndicator(
+                        color: Colors.white,
+                        strokeWidth: 2,
+                      ),
+                    )
+                  : const Text('Сохранить политику'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ResolveDisputeDialog extends ConsumerStatefulWidget {
+  final OpenCashDispute dispute;
+
+  const _ResolveDisputeDialog({required this.dispute});
+
+  @override
+  ConsumerState<_ResolveDisputeDialog> createState() =>
+      _ResolveDisputeDialogState();
+}
+
+class _ResolveDisputeDialogState extends ConsumerState<_ResolveDisputeDialog> {
+  final _noteCtrl = TextEditingController();
+  String _resolution = 'CONFIRM_PAID';
+  bool _submitting = false;
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _noteCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_submitting) return;
+    if (_noteCtrl.text.trim().length < 3) {
+      setState(() => _errorText = 'Укажите комментарий (минимум 3 символа)');
+      return;
+    }
+
+    setState(() {
+      _submitting = true;
+      _errorText = null;
+    });
+
+    try {
+      final msg = await ref
+          .read(adminCashMonitorProvider.notifier)
+          .resolveCashDispute(
+            jobId: widget.dispute.id,
+            workerId: widget.dispute.workerId,
+            resolution: _resolution,
+            note: _noteCtrl.text,
+          );
+      if (mounted) Navigator.pop(context, msg);
+    } catch (e) {
+      if (mounted) {
+        setState(() {
+          _submitting = false;
+          _errorText = ApiException.fromDioException(e).message;
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final d = widget.dispute;
+    return AlertDialog(
+      title: Text('Спор #${d.shortId}'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text(
+              'Сумма: ${formatKopeksRub(d.totalAmountKopeks)} • Комиссия: ${formatKopeksRub(d.platformCommissionKopeks)}',
+              style: const TextStyle(fontSize: 13, color: Color(0xFF475569)),
+            ),
+            if (d.reason != null && d.reason!.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Text(
+                'Причина: ${d.reason}',
+                style: const TextStyle(fontSize: 13),
+              ),
+            ],
+            const SizedBox(height: 14),
+            SegmentedButton<String>(
+              segments: const [
+                ButtonSegment(value: 'CONFIRM_PAID', label: Text('Оплачен')),
+                ButtonSegment(
+                  value: 'REVERSE_COMMISSION',
+                  label: Text('Возврат'),
+                ),
+              ],
+              selected: {_resolution},
+              onSelectionChanged: (s) => setState(() => _resolution = s.first),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _noteCtrl,
+              maxLines: 2,
+              decoration: const InputDecoration(
+                labelText: 'Решение администратора',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            if (_errorText != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _errorText!,
+                style: const TextStyle(
+                  color: Color(0xFFDC2626),
+                  fontSize: 12.5,
+                ),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _submitting ? null : () => Navigator.pop(context),
+          child: const Text('Отмена'),
+        ),
+        FilledButton(
+          onPressed: _submitting ? null : _submit,
+          child: _submitting
+              ? const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(
+                    color: Colors.white,
+                    strokeWidth: 2,
+                  ),
+                )
+              : const Text('Закрыть спор'),
+        ),
+      ],
+    );
+  }
+}
+
 class _WorkerLedgerSheet extends ConsumerWidget {
   final WorkerCashItem worker;
   final ScrollController scrollController;
@@ -1051,17 +1395,48 @@ class _WorkerLedgerSheet extends ConsumerWidget {
               ),
             ),
           ),
-          const SizedBox(height: 14),
-          Text(
-            'Журнал операций • ${worker.name}',
-            style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
-          ),
           const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Журнал операций • ${worker.name}',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+              IconButton(
+                icon: const Icon(LucideIcons.refresh_cw, size: 18),
+                tooltip: 'Обновить',
+                onPressed: () =>
+                    ref.invalidate(workerLedgerProvider(worker.workerId)),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
           Expanded(
             child: ledgerAsync.when(
               loading: () => const Center(child: CircularProgressIndicator()),
               error: (err, _) => Center(
-                child: Text(ApiException.fromDioException(err).message),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Text(
+                      ApiException.fromDioException(err).message,
+                      textAlign: TextAlign.center,
+                    ),
+                    const SizedBox(height: 10),
+                    OutlinedButton(
+                      onPressed: () =>
+                          ref.invalidate(workerLedgerProvider(worker.workerId)),
+                      child: const Text('Повторить'),
+                    ),
+                  ],
+                ),
               ),
               data: (entries) {
                 if (entries.isEmpty) {
@@ -1074,6 +1449,10 @@ class _WorkerLedgerSheet extends ConsumerWidget {
                   itemBuilder: (_, i) {
                     final e = entries[i];
                     final isPositive = e.amountKopeks > 0;
+                    final dateStr = e.createdAt != null
+                        ? DateFormat('dd.MM.yy HH:mm')
+                              .format(e.createdAt!.toLocal())
+                        : null;
                     return ListTile(
                       contentPadding: EdgeInsets.zero,
                       title: Text(
@@ -1084,7 +1463,10 @@ class _WorkerLedgerSheet extends ConsumerWidget {
                         ),
                       ),
                       subtitle: Text(
-                        '${e.entryType}${e.createdByName != null ? ' • ${e.createdByName}' : ''}\nБаланс после: ${formatKopeksRub(e.balanceAfterKopeks, signed: true)}',
+                        '${e.entryType}'
+                        '${e.createdByName != null ? ' • ${e.createdByName}' : ''}'
+                        '${dateStr != null ? ' • $dateStr' : ''}\n'
+                        'Баланс после: ${formatKopeksRub(e.balanceAfterKopeks, signed: true)}',
                         style: const TextStyle(
                           fontSize: 11.5,
                           color: Color(0xFF64748B),
@@ -1136,15 +1518,22 @@ class _KpiTile extends StatelessWidget {
         children: [
           Text(
             label,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
             style: const TextStyle(fontSize: 12, color: Color(0xFF64748B)),
           ),
           const SizedBox(height: 6),
-          Text(
-            value,
-            style: TextStyle(
-              fontSize: 19,
-              fontWeight: FontWeight.w800,
-              color: accent,
+          FittedBox(
+            fit: BoxFit.scaleDown,
+            alignment: Alignment.centerLeft,
+            child: Text(
+              value,
+              maxLines: 1,
+              style: TextStyle(
+                fontSize: 19,
+                fontWeight: FontWeight.w800,
+                color: accent,
+              ),
             ),
           ),
         ],

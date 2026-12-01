@@ -9,14 +9,29 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/network/api_client.dart';
 import '../../../core/network/api_exceptions.dart';
+import '../../../core/router/route_names.dart';
 import '../../chat/data/chat_repository.dart';
 import '../data/job_model.dart';
-import '../providers/job_detail_provider.dart';
+import '../providers/job_detail_provider.dart'
+    show
+        AssignableWorkerModel,
+        availableWorkersForJobProvider,
+        jobAuditLogsProvider,
+        jobDetailProvider;
+import '../providers/job_provider.dart' show jobStatsProvider, jobsListProvider;
 
-typedef JsonMap = Map<String, dynamic>;
-typedef StringList = List<String>;
 typedef WorkerSelectCallback = void Function(String workerId);
 typedef StatusTranslator = String Function(String status);
+
+class _BroadcastFormResult {
+  final String customMessage;
+  final bool onlySameCity;
+
+  const _BroadcastFormResult({
+    required this.customMessage,
+    required this.onlySameCity,
+  });
+}
 
 class JobDetailScreen extends ConsumerStatefulWidget {
   final String jobId;
@@ -28,6 +43,23 @@ class JobDetailScreen extends ConsumerStatefulWidget {
 
 class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
   bool _isProcessing = false;
+  bool _isStartingChat = false;
+
+  void _invalidateJobCaches() {
+    ref.invalidate(jobDetailProvider(widget.jobId));
+    ref.invalidate(jobAuditLogsProvider(widget.jobId));
+    ref.invalidate(jobStatsProvider);
+    ref.invalidate(jobsListProvider);
+  }
+
+  Future<void> _safeRefresh() async {
+    ref.invalidate(jobDetailProvider(widget.jobId));
+    try {
+      await ref.read(jobDetailProvider(widget.jobId).future);
+    } catch (_) {
+      // Error UI is handled by jobAsync.when
+    }
+  }
 
   // ==========================================
   // HARDWARE INTEGRATIONS
@@ -51,14 +83,30 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
     }
   }
 
-  Future<void> _startChat(String participantId) async {
+  Future<void> _startChat({
+    required String participantId,
+    String? partnerName,
+    String? partnerAvatar,
+  }) async {
+    if (_isStartingChat) return;
+    setState(() => _isStartingChat = true);
+
     try {
       final session = await ref
           .read(chatRepositoryProvider)
           .initiateChat(participantId);
-      if (mounted) {
-        context.push('/chat/${session.id}/$participantId');
-      }
+      if (!mounted) return;
+
+      final uri = Uri(
+        path: '${AppRoutes.chatDetail}/${session.id}/$participantId',
+        queryParameters: {
+          if (partnerName != null && partnerName.trim().isNotEmpty)
+            'partnerName': partnerName.trim(),
+          if (partnerAvatar != null && partnerAvatar.trim().isNotEmpty)
+            'partnerAvatar': partnerAvatar.trim(),
+        },
+      );
+      context.push(uri.toString());
     } catch (e) {
       if (mounted) {
         final msg = ApiException.fromDioException(e).message;
@@ -69,6 +117,8 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
           ),
         );
       }
+    } finally {
+      if (mounted) setState(() => _isStartingChat = false);
     }
   }
 
@@ -76,24 +126,24 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
   // API MUTATIONS
   // ==========================================
   Future<void> _unassignWorker() async {
+    if (_isProcessing) return;
     setState(() => _isProcessing = true);
+
     try {
       await ref
           .read(apiClientProvider)
           .dio
           .patch('/jobs/admin/${widget.jobId}/unassign');
 
-      ref.invalidate(jobDetailProvider(widget.jobId));
-      ref.invalidate(jobAuditLogsProvider(widget.jobId));
+      if (!mounted) return;
+      _invalidateJobCaches();
 
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Исполнитель успешно снят с заказа'),
-            backgroundColor: Colors.orange,
-          ),
-        );
-      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Исполнитель успешно снят с заказа'),
+          backgroundColor: Colors.orange,
+        ),
+      );
     } catch (e) {
       if (mounted) {
         final msg = ApiException.fromDioException(e).message;
@@ -102,14 +152,14 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
         );
       }
     } finally {
-      if (mounted) {
-        setState(() => _isProcessing = false);
-      }
+      if (mounted) setState(() => _isProcessing = false);
     }
   }
 
   Future<void> _updateJobStatus(String status, {String? workerId}) async {
+    if (_isProcessing) return;
     setState(() => _isProcessing = true);
+
     try {
       await ref
           .read(apiClientProvider)
@@ -122,21 +172,19 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
             },
           );
 
-      ref.invalidate(jobDetailProvider(widget.jobId));
-      ref.invalidate(jobAuditLogsProvider(widget.jobId));
+      if (!mounted) return;
+      _invalidateJobCaches();
 
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              workerId != null
-                  ? 'Исполнитель успешно назначен'
-                  : 'Статус заказа обновлен',
-            ),
-            backgroundColor: Colors.green,
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            workerId != null
+                ? 'Исполнитель успешно назначен'
+                : 'Статус заказа обновлен',
           ),
-        );
-      }
+          backgroundColor: Colors.green,
+        ),
+      );
     } catch (e) {
       if (mounted) {
         final msg = ApiException.fromDioException(e).message;
@@ -145,14 +193,47 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
         );
       }
     } finally {
-      if (mounted) {
-        setState(() => _isProcessing = false);
-      }
+      if (mounted) setState(() => _isProcessing = false);
     }
   }
 
+  Future<void> _confirmAndUpdatePaymentStatus(String paymentStatus) async {
+    if (_isProcessing) return;
+
+    if (paymentStatus == 'PENDING') {
+      final confirm = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Сбросить статус оплаты?'),
+          content: const Text(
+            'Статус оплаты заказа вернется в ожидание (PENDING). Продолжить?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Отмена'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(backgroundColor: Colors.orange),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text(
+                'Сбросить',
+                style: TextStyle(color: Colors.white),
+              ),
+            ),
+          ],
+        ),
+      );
+      if (confirm != true || !mounted) return;
+    }
+
+    await _updatePaymentStatus(paymentStatus);
+  }
+
   Future<void> _updatePaymentStatus(String paymentStatus) async {
+    if (_isProcessing) return;
     setState(() => _isProcessing = true);
+
     try {
       final response = await ref
           .read(apiClientProvider)
@@ -162,23 +243,21 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
             data: {'paymentStatus': paymentStatus},
           );
 
-      ref.invalidate(jobDetailProvider(widget.jobId));
-      ref.invalidate(jobAuditLogsProvider(widget.jobId));
+      if (!mounted) return;
+      _invalidateJobCaches();
 
       final msg = (response.data is Map && response.data['message'] != null)
           ? response.data['message'].toString()
           : 'Статус оплаты обновлен';
 
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(msg),
-            backgroundColor: paymentStatus == 'PAID'
-                ? Colors.green
-                : Colors.orange,
-          ),
-        );
-      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(msg),
+          backgroundColor: paymentStatus == 'PAID'
+              ? Colors.green
+              : Colors.orange,
+        ),
+      );
     } catch (e) {
       if (mounted) {
         final msg = ApiException.fromDioException(e).message;
@@ -187,9 +266,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
         );
       }
     } finally {
-      if (mounted) {
-        setState(() => _isProcessing = false);
-      }
+      if (mounted) setState(() => _isProcessing = false);
     }
   }
 
@@ -197,7 +274,9 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
     String? customMessage,
     required bool onlySameCity,
   }) async {
+    if (_isProcessing) return;
     setState(() => _isProcessing = true);
+
     try {
       final response = await ref
           .read(apiClientProvider)
@@ -211,8 +290,8 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
             },
           );
 
-      ref.invalidate(jobDetailProvider(widget.jobId));
-      ref.invalidate(jobAuditLogsProvider(widget.jobId));
+      if (!mounted) return;
+      _invalidateJobCaches();
 
       final msg = (response.data is Map && response.data['message'] != null)
           ? response.data['message'].toString()
@@ -222,14 +301,12 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
           ? int.tryParse(response.data['sentCount'].toString()) ?? 0
           : 0;
 
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(msg),
-            backgroundColor: sentCount > 0 ? Colors.green : Colors.orange,
-          ),
-        );
-      }
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(msg),
+          backgroundColor: sentCount > 0 ? Colors.green : Colors.orange,
+        ),
+      );
     } catch (e) {
       if (mounted) {
         final msg = ApiException.fromDioException(e).message;
@@ -238,9 +315,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
         );
       }
     } finally {
-      if (mounted) {
-        setState(() => _isProcessing = false);
-      }
+      if (mounted) setState(() => _isProcessing = false);
     }
   }
 
@@ -248,7 +323,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
   // MODALS & DIALOGS
   // ==========================================
   void _showAssignWorkerModal(JobModel job) {
-    showModalBottomSheet(
+    showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.white,
@@ -265,116 +340,35 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
     );
   }
 
-  void _showBroadcastDialog(JobModel job) {
-    final msgController = TextEditingController();
-    bool onlySameCity = job.city != null && job.city!.trim().isNotEmpty;
-
-    showDialog(
+  Future<void> _showBroadcastDialog(JobModel job) async {
+    final result = await showDialog<_BroadcastFormResult>(
       context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (ctx, setDialogState) {
-          return AlertDialog(
-            title: const Row(
-              children: [
-                Icon(LucideIcons.megaphone, color: Colors.indigo, size: 22),
-                SizedBox(width: 8),
-                Expanded(
-                  child: Text(
-                    'Push-рассылка мастерам',
-                    style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
-                  ),
-                ),
-              ],
-            ),
-            content: SingleChildScrollView(
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Уведомление получат только активные и одобренные мастера, зарегистрированные в категории «${job.categoryName ?? "Услуга"}»${job.subcategoryName != null ? " (${job.subcategoryName})" : ""}.',
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: Colors.grey.shade700,
-                      height: 1.35,
-                    ),
-                  ),
-                  const SizedBox(height: 14),
-                  TextField(
-                    controller: msgController,
-                    maxLines: 3,
-                    maxLength: 250,
-                    decoration: InputDecoration(
-                      labelText: 'Текст сообщения (необязательно)',
-                      hintText: 'Оставьте пустым для стандартного текста с ценой и адресом...',
-                      border: OutlineInputBorder(
-                        borderRadius: BorderRadius.circular(12),
-                      ),
-                    ),
-                  ),
-                  if (job.city != null && job.city!.trim().isNotEmpty) ...[
-                    const SizedBox(height: 4),
-                    CheckboxListTile(
-                      contentPadding: EdgeInsets.zero,
-                      dense: true,
-                      value: onlySameCity,
-                      activeColor: Colors.indigo,
-                      title: Text(
-                        'Только мастерам из г. ${job.city}',
-                        style: const TextStyle(
-                          fontSize: 13.5,
-                          fontWeight: FontWeight.w500,
-                        ),
-                      ),
-                      onChanged: (val) =>
-                          setDialogState(() => onlySameCity = val ?? false),
-                    ),
-                  ],
-                ],
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(dialogContext),
-                child: const Text('Отмена'),
-              ),
-              ElevatedButton.icon(
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.indigo,
-                  foregroundColor: Colors.white,
-                ),
-                onPressed: () {
-                  Navigator.pop(dialogContext);
-                  _broadcastToEligibleWorkers(
-                    customMessage: msgController.text,
-                    onlySameCity: onlySameCity,
-                  );
-                },
-                icon: const Icon(LucideIcons.send, size: 16),
-                label: const Text('Отправить Push'),
-              ),
-            ],
-          );
-        },
-      ),
+      builder: (_) => _BroadcastDialog(job: job),
     );
+
+    if (result != null && mounted) {
+      await _broadcastToEligibleWorkers(
+        customMessage: result.customMessage,
+        onlySameCity: result.onlySameCity,
+      );
+    }
   }
 
   void _showAuditLogsModal(JobModel job) {
-    showModalBottomSheet(
+    showModalBottomSheet<void>(
       context: context,
       isScrollControlled: true,
       backgroundColor: Colors.white,
       shape: const RoundedRectangleBorder(
         borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
       ),
-      builder: (sheetContext) =>
+      builder: (_) =>
           _AuditLogsBottomSheet(job: job, statusTranslator: _getStatusText),
     );
   }
 
   void _showCancelDialog() {
-    showDialog(
+    showDialog<void>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('Отменить заказ?'),
@@ -403,7 +397,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
   }
 
   void _showUnassignDialog() {
-    showDialog(
+    showDialog<void>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('Снять исполнителя?'),
@@ -433,10 +427,10 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
 
   void _openPhotoGalleryViewer({
     required String title,
-    required StringList photos,
+    required List<String> photos,
     required int initialIndex,
   }) {
-    Navigator.of(context).push(
+    Navigator.of(context, rootNavigator: true).push(
       MaterialPageRoute(
         fullscreenDialog: true,
         builder: (_) => _FullScreenGalleryViewer(
@@ -458,11 +452,30 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
       appBar: AppBar(
-        title: const Text('Детали заказа'),
+        leading: IconButton(
+          icon: const Icon(LucideIcons.arrow_left, color: Color(0xFF0F172A)),
+          onPressed: () {
+            if (context.canPop()) {
+              context.pop();
+            } else {
+              context.go(AppRoutes.home);
+            }
+          },
+        ),
+        title: const Text(
+          'Детали заказа',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
         backgroundColor: Colors.white,
         surfaceTintColor: Colors.white,
         elevation: 0,
         actions: [
+          IconButton(
+            icon: const Icon(LucideIcons.refresh_cw, size: 18),
+            tooltip: 'Обновить',
+            onPressed: _safeRefresh,
+          ),
           jobAsync.when(
             data: (job) => IconButton(
               icon: const Icon(LucideIcons.timeline, color: Colors.blueGrey),
@@ -489,13 +502,12 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                 ),
                 const SizedBox(height: 12),
                 Text(
-                  'Ошибка загрузки заказа: $err',
+                  'Ошибка загрузки заказа: ${ApiException.fromDioException(err).message}',
                   textAlign: TextAlign.center,
                 ),
                 const SizedBox(height: 12),
                 OutlinedButton.icon(
-                  onPressed: () =>
-                      ref.invalidate(jobDetailProvider(widget.jobId)),
+                  onPressed: _safeRefresh,
                   icon: const Icon(LucideIcons.refresh_cw, size: 16),
                   label: const Text('Повторить'),
                 ),
@@ -504,15 +516,14 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
           ),
         ),
         data: (job) => RefreshIndicator(
-          onRefresh: () async =>
-              ref.invalidate(jobDetailProvider(widget.jobId)),
+          onRefresh: _safeRefresh,
           child: SingleChildScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
             padding: const EdgeInsets.all(16),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // 1. LIVE SLA TIMER & STALE-JOB ALERT BANNER (when PENDING & unassigned)
+                // 1. LIVE SLA TIMER & STALE-JOB ALERT BANNER
                 if (job.isWaitingForWorker) ...[
                   _SlaAlertBanner(
                     job: job,
@@ -622,6 +633,8 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
               const Expanded(
                 child: Text(
                   'Фотоконтроль (ДО и ПОСЛЕ)',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
                   style: TextStyle(
                     fontSize: 16,
                     fontWeight: FontWeight.bold,
@@ -629,7 +642,8 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                   ),
                 ),
               ),
-              if (hasAfter)
+              if (hasAfter) ...[
+                const SizedBox(width: 8),
                 Container(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 10,
@@ -640,7 +654,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: Text(
-                    'Отчет загружен (${job.completionPhotos.length})',
+                    'Отчет (${job.completionPhotos.length})',
                     style: TextStyle(
                       fontSize: 11.5,
                       fontWeight: FontWeight.bold,
@@ -648,6 +662,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                     ),
                   ),
                 ),
+              ],
             ],
           ),
           const SizedBox(height: 16),
@@ -676,21 +691,26 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
 
           // Worker "AFTER" Completion Photos
           Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
             children: [
-              Text(
-                'Фото ПОСЛЕ выполнения (от мастера: ${job.completionPhotos.length})',
-                style: TextStyle(
-                  fontSize: 13,
-                  fontWeight: FontWeight.w600,
-                  color: Colors.grey.shade700,
+              Expanded(
+                child: Text(
+                  'Фото ПОСЛЕ выполнения (от мастера: ${job.completionPhotos.length})',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    fontSize: 13,
+                    fontWeight: FontWeight.w600,
+                    color: Colors.grey.shade700,
+                  ),
                 ),
               ),
-              if (job.completedAt != null)
+              if (job.completedAt != null) ...[
+                const SizedBox(width: 8),
                 Text(
                   DateFormat('dd.MM HH:mm').format(job.completedAt!.toLocal()),
                   style: const TextStyle(fontSize: 12, color: Colors.grey),
                 ),
+              ],
             ],
           ),
           const SizedBox(height: 8),
@@ -708,82 +728,92 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
               badgeText: 'ПОСЛЕ',
             ),
 
-          // Payment & Quality Verification Action inside the card when COMPLETED
+          // Payment & Quality Verification Action when COMPLETED
           if (job.status == 'COMPLETED') ...[
             const SizedBox(height: 16),
             Container(
               padding: const EdgeInsets.all(12),
               decoration: BoxDecoration(
-                color: job.paymentStatus == 'PAID'
-                    ? Colors.green.shade50
-                    : Colors.amber.shade50,
+                color: job.isPaid ? Colors.green.shade50 : Colors.amber.shade50,
                 borderRadius: BorderRadius.circular(12),
                 border: Border.all(
-                  color: job.paymentStatus == 'PAID'
+                  color: job.isPaid
                       ? Colors.green.shade200
                       : Colors.amber.shade300,
                 ),
               ),
-              child: Row(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
-                  Icon(
-                    job.paymentStatus == 'PAID'
-                        ? LucideIcons.circle_check
-                        : LucideIcons.clock,
-                    color: job.paymentStatus == 'PAID'
-                        ? Colors.green.shade700
-                        : Colors.amber.shade900,
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      job.paymentStatus == 'PAID'
-                          ? 'Фотоотчет проверен • Оплата подтверждена (PAID)'
-                          : 'Ожидает подтверждения оплаты (PAYMENT_PENDING)',
-                      style: TextStyle(
-                        fontSize: 13,
-                        fontWeight: FontWeight.w600,
-                        color: job.paymentStatus == 'PAID'
-                            ? Colors.green.shade900
+                  Row(
+                    children: [
+                      Icon(
+                        job.isPaid
+                            ? LucideIcons.circle_check
+                            : LucideIcons.clock,
+                        color: job.isPaid
+                            ? Colors.green.shade700
                             : Colors.amber.shade900,
                       ),
-                    ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          job.isPaid
+                              ? (job.isCashJob
+                                    ? 'Оплата наличными подтверждена (CASH_CONFIRMED)'
+                                    : 'Фотоотчет проверен • Оплата подтверждена (PAID)')
+                              : (job.paymentStatus == 'CASH_DUE'
+                                    ? 'Ожидает подтверждения наличных от мастера (CASH_DUE)'
+                                    : 'Ожидает подтверждения оплаты (PAYMENT_PENDING)'),
+                          style: TextStyle(
+                            fontSize: 13,
+                            fontWeight: FontWeight.w600,
+                            color: job.isPaid
+                                ? Colors.green.shade900
+                                : Colors.amber.shade900,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
-                  const SizedBox(width: 8),
-                  if (job.paymentStatus != 'PAID')
-                    ElevatedButton(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.green,
-                        foregroundColor: Colors.white,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 8,
-                        ),
-                        shape: RoundedRectangleBorder(
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                      ),
-                      onPressed: _isProcessing
-                          ? null
-                          : () => _updatePaymentStatus('PAID'),
-                      child: const Text(
-                        'Подтвердить',
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.bold,
-                        ),
-                      ),
-                    )
-                  else
-                    TextButton(
-                      onPressed: _isProcessing
-                          ? null
-                          : () => _updatePaymentStatus('PENDING'),
-                      child: const Text(
-                        'Отменить',
-                        style: TextStyle(fontSize: 12),
-                      ),
-                    ),
+                  const SizedBox(height: 10),
+                  Align(
+                    alignment: Alignment.centerRight,
+                    child: !job.isPaid
+                        ? ElevatedButton(
+                            style: ElevatedButton.styleFrom(
+                              backgroundColor: Colors.green,
+                              foregroundColor: Colors.white,
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 9,
+                              ),
+                              shape: RoundedRectangleBorder(
+                                borderRadius: BorderRadius.circular(10),
+                              ),
+                            ),
+                            onPressed: _isProcessing
+                                ? null
+                                : () => _confirmAndUpdatePaymentStatus('PAID'),
+                            child: const Text(
+                              'Подтвердить оплату',
+                              style: TextStyle(
+                                fontSize: 12.5,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          )
+                        : TextButton(
+                            onPressed: _isProcessing
+                                ? null
+                                : () =>
+                                      _confirmAndUpdatePaymentStatus('PENDING'),
+                            child: const Text(
+                              'Сбросить статус оплаты',
+                              style: TextStyle(fontSize: 12.5),
+                            ),
+                          ),
+                  ),
                 ],
               ),
             ),
@@ -824,7 +854,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
 
   Widget _buildHorizontalPhotoStrip({
     required String title,
-    required StringList photos,
+    required List<String> photos,
     required Color badgeColor,
     required String badgeText,
   }) {
@@ -850,6 +880,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                     photoUrl,
                     width: 110,
                     height: 110,
+                    cacheWidth: 240,
                     fit: BoxFit.cover,
                     errorBuilder: (_, __, ___) => Container(
                       width: 110,
@@ -933,53 +964,64 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Row(
-            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Wrap(
-                spacing: 8,
-                children: [
-                  Container(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: 12,
-                      vertical: 6,
-                    ),
-                    decoration: BoxDecoration(
-                      color: _getStatusColor(job.status).withValues(alpha: 0.1),
-                      borderRadius: BorderRadius.circular(20),
-                    ),
-                    child: Text(
-                      _getStatusText(job.status),
-                      style: TextStyle(
-                        color: _getStatusColor(job.status),
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                  ),
-                  if (job.status == 'COMPLETED')
+              Expanded(
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 6,
+                  children: [
                     Container(
                       padding: const EdgeInsets.symmetric(
-                        horizontal: 10,
+                        horizontal: 12,
                         vertical: 6,
                       ),
                       decoration: BoxDecoration(
-                        color: job.paymentStatus == 'PAID'
-                            ? Colors.green.shade50
-                            : Colors.amber.shade50,
+                        color: _getStatusColor(job.status)
+                            .withValues(alpha: 0.1),
                         borderRadius: BorderRadius.circular(20),
                       ),
                       child: Text(
-                        job.paymentStatus == 'PAID' ? 'Оплачен' : 'Ждет оплаты',
+                        _getStatusText(job.status),
                         style: TextStyle(
-                          fontSize: 12,
+                          color: _getStatusColor(job.status),
                           fontWeight: FontWeight.bold,
-                          color: job.paymentStatus == 'PAID'
-                              ? Colors.green.shade800
-                              : Colors.amber.shade900,
                         ),
                       ),
                     ),
-                ],
+                    if (job.status == 'COMPLETED')
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 10,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: job.isPaid
+                              ? Colors.green.shade50
+                              : Colors.amber.shade50,
+                          borderRadius: BorderRadius.circular(20),
+                        ),
+                        child: Text(
+                          job.isPaid
+                              ? (job.isCashJob
+                                    ? 'Оплачен наличными'
+                                    : 'Оплачен')
+                              : (job.paymentStatus == 'CASH_DUE'
+                                    ? 'Ждет наличные'
+                                    : 'Ждет оплаты'),
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.bold,
+                            color: job.isPaid
+                                ? Colors.green.shade800
+                                : Colors.amber.shade900,
+                          ),
+                        ),
+                      ),
+                  ],
+                ),
               ),
+              const SizedBox(width: 8),
               Text(
                 '№ $shortId',
                 style: const TextStyle(
@@ -1008,19 +1050,43 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
             children: [
               const Icon(LucideIcons.wallet, size: 20, color: Colors.blue),
               const SizedBox(width: 8),
-              Text(
-                job.budget != null
-                    ? '${job.budget!.toStringAsFixed(0)} ₽'
-                    : 'Не указан',
-                style: const TextStyle(
-                  fontSize: 16,
-                  fontWeight: FontWeight.bold,
+              Expanded(
+                child: Text(
+                  job.budget != null
+                      ? '${job.budget!.toStringAsFixed(0)} ₽'
+                      : 'Не указан',
+                  style: const TextStyle(
+                    fontSize: 16,
+                    fontWeight: FontWeight.bold,
+                  ),
                 ),
               ),
             ],
           ),
           const SizedBox(height: 12),
           Row(
+            children: [
+              Icon(
+                job.isCashJob ? LucideIcons.banknote : LucideIcons.credit_card,
+                size: 20,
+                color: job.isCashJob ? Colors.green.shade700 : Colors.indigo,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  job.isCashJob
+                      ? 'Оплата: Наличные'
+                      : (job.paymentMethod == 'B2B'
+                            ? 'Оплата: Безналичный счет (B2B)'
+                            : 'Оплата: Карта онлайн'),
+                  style: const TextStyle(fontWeight: FontWeight.w500),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Icon(LucideIcons.map_pin, size: 20, color: Colors.red),
               const SizedBox(width: 8),
@@ -1050,6 +1116,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
     required String participantId,
   }) {
     final hasImage = imageUrl != null && imageUrl.trim().isNotEmpty;
+    final hasPhone = mobile != null && mobile.trim().isNotEmpty;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.start,
@@ -1074,7 +1141,10 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
             children: [
               CircleAvatar(
                 backgroundColor: Colors.grey.shade100,
-                backgroundImage: hasImage ? NetworkImage(imageUrl) : null,
+                backgroundImage: hasImage
+                    ? ResizeImage(NetworkImage(imageUrl), width: 120)
+                    : null,
+                onBackgroundImageError: hasImage ? (_, __) {} : null,
                 child: !hasImage
                     ? const Icon(LucideIcons.user, color: Colors.grey)
                     : null,
@@ -1086,27 +1156,44 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                   children: [
                     Text(
                       name,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(fontWeight: FontWeight.bold),
                     ),
                     Text(
-                      (mobile != null && mobile.trim().isNotEmpty)
-                          ? mobile
-                          : 'Нет телефона',
+                      hasPhone ? mobile : 'Нет телефона',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: const TextStyle(color: Colors.grey, fontSize: 13),
                     ),
                   ],
                 ),
               ),
               IconButton(
-                icon: const Icon(LucideIcons.phone, color: Colors.green),
-                onPressed: () => _makeCall(mobile),
+                icon: Icon(
+                  LucideIcons.phone,
+                  color: hasPhone ? Colors.green : Colors.grey.shade300,
+                ),
+                onPressed: hasPhone ? () => _makeCall(mobile) : null,
               ),
               IconButton(
-                icon: const Icon(
-                  LucideIcons.message_circle,
-                  color: Colors.blue,
-                ),
-                onPressed: () => _startChat(participantId),
+                icon: _isStartingChat
+                    ? const SizedBox(
+                        width: 18,
+                        height: 18,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(
+                        LucideIcons.message_circle,
+                        color: Colors.blue,
+                      ),
+                onPressed: _isStartingChat
+                    ? null
+                    : () => _startChat(
+                        participantId: participantId,
+                        partnerName: name,
+                        partnerAvatar: imageUrl,
+                      ),
               ),
             ],
           ),
@@ -1140,11 +1227,13 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
             children: [
               Icon(LucideIcons.circle_exclamation_point, color: Colors.orange),
               SizedBox(width: 12),
-              Text(
-                'Исполнитель еще не назначен',
-                style: TextStyle(
-                  color: Colors.orange,
-                  fontWeight: FontWeight.bold,
+              Expanded(
+                child: Text(
+                  'Исполнитель еще не назначен',
+                  style: TextStyle(
+                    color: Colors.orange,
+                    fontWeight: FontWeight.bold,
+                  ),
                 ),
               ),
             ],
@@ -1166,7 +1255,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
         ),
         const SizedBox(height: 12),
 
-        // Broadcast Push Button (Available whenever job is PENDING)
+        // Broadcast Push Button (Available whenever job is PENDING & unassigned)
         if (job.status == 'PENDING' && hasNoWorker) ...[
           SizedBox(
             width: double.infinity,
@@ -1174,7 +1263,10 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
               style: OutlinedButton.styleFrom(
                 foregroundColor: Colors.indigo,
                 side: BorderSide(color: Colors.indigo.shade300, width: 1.5),
-                padding: const EdgeInsets.symmetric(vertical: 14),
+                padding: const EdgeInsets.symmetric(
+                  vertical: 14,
+                  horizontal: 12,
+                ),
                 shape: RoundedRectangleBorder(
                   borderRadius: BorderRadius.circular(12),
                 ),
@@ -1183,8 +1275,10 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
               icon: const Icon(LucideIcons.megaphone, size: 18),
               label: Text(
                 job.lastBroadcastAt != null
-                    ? 'Повторить Push-рассылку подходящим мастерам'
-                    : 'Разослать Push-уведомление подходящим мастерам',
+                    ? 'Повторить Push-рассылку мастерам'
+                    : 'Разослать Push подходящим мастерам',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
                 style: const TextStyle(fontWeight: FontWeight.bold),
               ),
             ),
@@ -1195,13 +1289,15 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
         if (job.status != 'COMPLETED')
           Row(
             children: [
-              // 1. If NO worker is assigned, show Assign Button
               if (job.status == 'PENDING' && hasNoWorker) ...[
                 Expanded(
                   child: ElevatedButton.icon(
                     style: ElevatedButton.styleFrom(
                       backgroundColor: Colors.blue,
-                      padding: const EdgeInsets.symmetric(vertical: 16),
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 16,
+                        horizontal: 10,
+                      ),
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(12),
                       ),
@@ -1214,6 +1310,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                         : const Icon(
                             LucideIcons.user_check,
                             color: Colors.white,
+                            size: 18,
                           ),
                     label: _isProcessing
                         ? const SizedBox(
@@ -1224,16 +1321,18 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                               strokeWidth: 2,
                             ),
                           )
-                        : const Text(
-                            'Назначить',
-                            style: TextStyle(color: Colors.white),
+                        : const FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              'Назначить',
+                              maxLines: 1,
+                              style: TextStyle(color: Colors.white),
+                            ),
                           ),
                   ),
                 ),
                 const SizedBox(width: 12),
               ],
-
-              // 2. If a worker IS assigned (and job is active), show Unassign Button
               if (!hasNoWorker &&
                   (job.status == 'ACCEPTED' || job.status == 'ONGOING')) ...[
                 Expanded(
@@ -1242,34 +1341,44 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
                       backgroundColor: Colors.orange.shade50,
                       foregroundColor: Colors.orange,
                       elevation: 0,
-                      padding: const EdgeInsets.symmetric(vertical: 16),
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 16,
+                        horizontal: 10,
+                      ),
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(12),
                       ),
                     ),
                     onPressed: _isProcessing ? null : _showUnassignDialog,
-                    icon: const Icon(LucideIcons.user_minus),
-                    label: const Text('Снять исполнителя'),
+                    icon: const Icon(LucideIcons.user_minus, size: 18),
+                    label: const FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text('Снять мастера', maxLines: 1),
+                    ),
                   ),
                 ),
                 const SizedBox(width: 12),
               ],
-
-              // 3. Cancel Job Button
               Expanded(
                 child: ElevatedButton.icon(
                   style: ElevatedButton.styleFrom(
                     backgroundColor: Colors.red.shade50,
                     foregroundColor: Colors.red,
                     elevation: 0,
-                    padding: const EdgeInsets.symmetric(vertical: 16),
+                    padding: const EdgeInsets.symmetric(
+                      vertical: 16,
+                      horizontal: 10,
+                    ),
                     shape: RoundedRectangleBorder(
                       borderRadius: BorderRadius.circular(12),
                     ),
                   ),
                   onPressed: _isProcessing ? null : _showCancelDialog,
-                  icon: const Icon(LucideIcons.circle_x),
-                  label: const Text('Отменить заказ'),
+                  icon: const Icon(LucideIcons.circle_x, size: 18),
+                  label: const FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text('Отменить заказ', maxLines: 1),
+                  ),
                 ),
               ),
             ],
@@ -1289,6 +1398,7 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
       case 'COMPLETED':
         return Colors.green;
       case 'CANCELLED':
+      case 'REFUSED':
         return Colors.red;
       case 'DISPUTED':
         return Colors.redAccent;
@@ -1309,11 +1419,130 @@ class _JobDetailScreenState extends ConsumerState<JobDetailScreen> {
         return 'Завершен';
       case 'CANCELLED':
         return 'Отменен';
+      case 'REFUSED':
+        return 'Отказ';
       case 'DISPUTED':
         return 'Спор';
       default:
         return status;
     }
+  }
+}
+
+// ==========================================
+// BROADCAST DIALOG (Properly disposes controller)
+// ==========================================
+class _BroadcastDialog extends StatefulWidget {
+  final JobModel job;
+
+  const _BroadcastDialog({required this.job});
+
+  @override
+  State<_BroadcastDialog> createState() => _BroadcastDialogState();
+}
+
+class _BroadcastDialogState extends State<_BroadcastDialog> {
+  final _msgController = TextEditingController();
+  late bool _onlySameCity;
+
+  @override
+  void initState() {
+    super.initState();
+    _onlySameCity =
+        widget.job.city != null && widget.job.city!.trim().isNotEmpty;
+  }
+
+  @override
+  void dispose() {
+    _msgController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final job = widget.job;
+    return AlertDialog(
+      title: const Row(
+        children: [
+          Icon(LucideIcons.megaphone, color: Colors.indigo, size: 22),
+          SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              'Push-рассылка мастерам',
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+            ),
+          ),
+        ],
+      ),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              'Уведомление получат только активные и одобренные мастера, зарегистрированные в категории «${job.categoryName ?? "Услуга"}»${job.subcategoryName != null ? " (${job.subcategoryName})" : ""}.',
+              style: TextStyle(
+                fontSize: 13,
+                color: Colors.grey.shade700,
+                height: 1.35,
+              ),
+            ),
+            const SizedBox(height: 14),
+            TextField(
+              controller: _msgController,
+              maxLines: 3,
+              maxLength: 250,
+              decoration: InputDecoration(
+                labelText: 'Текст сообщения (необязательно)',
+                hintText: 'Оставьте пустым для стандартного текста с ценой и адресом...',
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+            ),
+            if (job.city != null && job.city!.trim().isNotEmpty) ...[
+              const SizedBox(height: 4),
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                dense: true,
+                value: _onlySameCity,
+                activeColor: Colors.indigo,
+                title: Text(
+                  'Только мастерам из г. ${job.city}',
+                  style: const TextStyle(
+                    fontSize: 13.5,
+                    fontWeight: FontWeight.w500,
+                  ),
+                ),
+                onChanged: (val) =>
+                    setState(() => _onlySameCity = val ?? false),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Отмена'),
+        ),
+        ElevatedButton.icon(
+          style: ElevatedButton.styleFrom(
+            backgroundColor: Colors.indigo,
+            foregroundColor: Colors.white,
+          ),
+          onPressed: () => Navigator.pop(
+            context,
+            _BroadcastFormResult(
+              customMessage: _msgController.text,
+              onlySameCity: _onlySameCity,
+            ),
+          ),
+          icon: const Icon(LucideIcons.send, size: 16),
+          label: const Text('Отправить Push'),
+        ),
+      ],
+    );
   }
 }
 
@@ -1350,6 +1579,14 @@ class _SlaAlertBannerState extends State<_SlaAlertBanner> {
         });
       }
     });
+  }
+
+  @override
+  void didUpdateWidget(covariant _SlaAlertBanner oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.job.createdAt != widget.job.createdAt) {
+      _elapsed = DateTime.now().difference(widget.job.createdAt.toLocal());
+    }
   }
 
   @override
@@ -1420,6 +1657,7 @@ class _SlaAlertBannerState extends State<_SlaAlertBanner> {
                   ),
                 ),
               ),
+              const SizedBox(width: 8),
               Container(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 10,
@@ -1464,18 +1702,25 @@ class _SlaAlertBannerState extends State<_SlaAlertBanner> {
                           : Colors.amber.shade800,
                       foregroundColor: Colors.white,
                       elevation: 0,
-                      padding: const EdgeInsets.symmetric(vertical: 10),
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 10,
+                        horizontal: 8,
+                      ),
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(10),
                       ),
                     ),
                     onPressed: widget.onBroadcastTap,
-                    icon: const Icon(LucideIcons.megaphone, size: 16),
-                    label: const Text(
-                      'Push-рассылка',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.bold,
+                    icon: const Icon(LucideIcons.megaphone, size: 15),
+                    label: const FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        'Push-рассылка',
+                        maxLines: 1,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.bold,
+                        ),
                       ),
                     ),
                   ),
@@ -1487,18 +1732,25 @@ class _SlaAlertBannerState extends State<_SlaAlertBanner> {
                       foregroundColor: textColor,
                       side: BorderSide(color: borderColor),
                       backgroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(vertical: 10),
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 10,
+                        horizontal: 8,
+                      ),
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(10),
                       ),
                     ),
                     onPressed: widget.onAssignTap,
-                    icon: const Icon(LucideIcons.user_check, size: 16),
-                    label: const Text(
-                      'Выбрать вручную',
-                      style: TextStyle(
-                        fontSize: 12.5,
-                        fontWeight: FontWeight.bold,
+                    icon: const Icon(LucideIcons.user_check, size: 15),
+                    label: const FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        'Выбрать вручную',
+                        maxLines: 1,
+                        style: TextStyle(
+                          fontSize: 12.5,
+                          fontWeight: FontWeight.bold,
+                        ),
                       ),
                     ),
                   ),
@@ -1517,7 +1769,7 @@ class _SlaAlertBannerState extends State<_SlaAlertBanner> {
 // ==========================================
 class _FullScreenGalleryViewer extends StatefulWidget {
   final String title;
-  final StringList photos;
+  final List<String> photos;
   final int initialIndex;
 
   const _FullScreenGalleryViewer({
@@ -1557,6 +1809,8 @@ class _FullScreenGalleryViewerState extends State<_FullScreenGalleryViewer> {
         foregroundColor: Colors.white,
         title: Text(
           '${widget.title} (${_currentIndex + 1}/${widget.photos.length})',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
         ),
       ),
@@ -1622,8 +1876,8 @@ class _AssignWorkerBottomSheetState
     super.dispose();
   }
 
-  StringList _buildRequiredBadges() {
-    final StringList badges = [];
+  List<String> _buildRequiredBadges() {
+    final List<String> badges = [];
     if (widget.job.categoryName != null &&
         widget.job.categoryName!.trim().isNotEmpty) {
       badges.add(widget.job.categoryName!.trim());
@@ -1657,11 +1911,12 @@ class _AssignWorkerBottomSheetState
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 16, 16, 8),
               child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
                   const Expanded(
                     child: Text(
                       'Подходящие исполнители',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: TextStyle(
                         fontSize: 18,
                         fontWeight: FontWeight.bold,
@@ -1789,7 +2044,7 @@ class _AssignWorkerBottomSheetState
                         ),
                         const SizedBox(height: 12),
                         Text(
-                          'Ошибка загрузки исполнителей: $e',
+                          'Ошибка загрузки исполнителей: ${ApiException.fromDioException(e).message}',
                           textAlign: TextAlign.center,
                         ),
                         const SizedBox(height: 12),
@@ -1803,7 +2058,7 @@ class _AssignWorkerBottomSheetState
                     ),
                   ),
                 ),
-                data: (workers) {
+                data: (List<AssignableWorkerModel> workers) {
                   final filtered = _searchQuery.isEmpty
                       ? workers
                       : workers.where((w) {
@@ -1851,13 +2106,14 @@ class _AssignWorkerBottomSheetState
                   return ListView.separated(
                     controller: scrollController,
                     itemCount: filtered.length,
-                    separatorBuilder: (context, index) =>
-                        const Divider(height: 1),
+                    separatorBuilder: (_, __) => const Divider(height: 1),
                     itemBuilder: (context, index) {
                       final worker = filtered[index];
                       final hasAvatar =
                           worker.avatarUrl != null &&
                           worker.avatarUrl!.trim().isNotEmpty;
+                      final blockedForCashJob =
+                          widget.job.isCashJob && worker.isCashBlocked;
 
                       return ListTile(
                         contentPadding: const EdgeInsets.symmetric(
@@ -1868,8 +2124,12 @@ class _AssignWorkerBottomSheetState
                           radius: 24,
                           backgroundColor: Colors.blueGrey.shade50,
                           backgroundImage: hasAvatar
-                              ? NetworkImage(worker.avatarUrl!)
+                              ? ResizeImage(
+                                  NetworkImage(worker.avatarUrl!),
+                                  width: 100,
+                                )
                               : null,
+                          onBackgroundImageError: hasAvatar ? (_, __) {} : null,
                           child: !hasAvatar
                               ? const Icon(LucideIcons.user)
                               : null,
@@ -1879,12 +2139,15 @@ class _AssignWorkerBottomSheetState
                             Expanded(
                               child: Text(
                                 worker.name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
                                 style: const TextStyle(
                                   fontWeight: FontWeight.bold,
                                   fontSize: 15,
                                 ),
                               ),
                             ),
+                            const SizedBox(width: 4),
                             const Icon(
                               Icons.star_rounded,
                               size: 16,
@@ -1914,11 +2177,24 @@ class _AssignWorkerBottomSheetState
                                   worker.city!,
                                 if (worker.hasVehicle) 'Есть авто',
                               ].join(' • '),
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
                               style: TextStyle(
                                 fontSize: 12.5,
                                 color: Colors.grey.shade700,
                               ),
                             ),
+                            if (blockedForCashJob) ...[
+                              const SizedBox(height: 4),
+                              Text(
+                                'Наличные заблокированы (долг)',
+                                style: TextStyle(
+                                  fontSize: 11.5,
+                                  fontWeight: FontWeight.w600,
+                                  color: Colors.red.shade700,
+                                ),
+                              ),
+                            ],
                             if (worker.categoryNames.isNotEmpty) ...[
                               const SizedBox(height: 4),
                               Text(
@@ -1935,13 +2211,21 @@ class _AssignWorkerBottomSheetState
                         ),
                         trailing: ElevatedButton(
                           style: ElevatedButton.styleFrom(
-                            backgroundColor: Colors.blue,
+                            backgroundColor: blockedForCashJob
+                                ? Colors.grey.shade400
+                                : Colors.blue,
                             foregroundColor: Colors.white,
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 12,
+                              vertical: 8,
+                            ),
                             shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(10),
                             ),
                           ),
-                          onPressed: () => widget.onWorkerSelected(worker.id),
+                          onPressed: blockedForCashJob
+                              ? null
+                              : () => widget.onWorkerSelected(worker.id),
                           child: const Text('Выбрать'),
                         ),
                       );
@@ -1972,14 +2256,16 @@ class _AuditLogsBottomSheet extends ConsumerWidget {
   Color _getEventColor(String eventType, String? newStatus) {
     if (newStatus == 'COMPLETED' ||
         eventType == 'JOB_COMPLETED_BY_WORKER' ||
-        eventType == 'JOB_PAID_BY_CUSTOMER') {
+        eventType == 'JOB_PAID_BY_CUSTOMER' ||
+        eventType == 'CASH_CONFIRMED') {
       return Colors.green;
     }
     if (newStatus == 'CANCELLED' || newStatus == 'REFUSED') {
       return Colors.red;
     }
     if (eventType == 'WORKER_UNASSIGNED_BY_ADMIN' ||
-        eventType == 'WORKER_REVOKED_BY_ADMIN') {
+        eventType == 'WORKER_REVOKED_BY_ADMIN' ||
+        eventType == 'ADMIN_CASH_DISPUTE') {
       return Colors.orange;
     }
     if (eventType == 'JOB_BROADCAST_SENT_BY_ADMIN') {
@@ -2013,6 +2299,8 @@ class _AuditLogsBottomSheet extends ConsumerWidget {
         return 'Выполнено мастером (загружен фотоотчет)';
       case 'JOB_PAID_BY_CUSTOMER':
         return 'Оплата подтверждена (PAID)';
+      case 'CASH_CONFIRMED':
+        return 'Оплата наличными подтверждена';
       case 'JOB_PAYMENT_REVERTED_BY_ADMIN':
         return 'Статус оплаты возвращен в ожидание';
       default:
@@ -2051,8 +2339,12 @@ class _AuditLogsBottomSheet extends ConsumerWidget {
             Expanded(
               child: logsAsync.when(
                 loading: () => const Center(child: CircularProgressIndicator()),
-                error: (e, _) =>
-                    Center(child: Text('Ошибка загрузки истории: $e')),
+                error: (e, _) => Center(
+                  child: Text(
+                    'Ошибка загрузки истории: ${ApiException.fromDioException(e).message}',
+                    textAlign: TextAlign.center,
+                  ),
+                ),
                 data: (logs) {
                   if (logs.isEmpty) {
                     return const Center(
@@ -2072,18 +2364,13 @@ class _AuditLogsBottomSheet extends ConsumerWidget {
                     itemCount: logs.length,
                     itemBuilder: (context, index) {
                       final log = logs[index];
-
                       final localDate = log.createdAt.isUtc
                           ? log.createdAt.toLocal()
                           : log.createdAt;
                       final timeStr = DateFormat('dd.MM.yyyy HH:mm')
                           .format(localDate);
 
-                      JsonMap payloadData = JsonMap();
-                      if (log.payload != null) {
-                        payloadData = log.payload!;
-                      }
-
+                      final payloadData = log.payload;
                       final newStatus = payloadData['newStatus']?.toString();
                       final workerAssignedId =
                           (payloadData['workerAssigned'] ??

@@ -42,13 +42,14 @@ class UploaderService {
   }
 
   /// Uploads a file directly to cloud storage (MinIO/S3) via a backend Presigned URL.
-  /// Compresses images (including HEIC/HEIF -> JPEG) and strips EXIF GPS metadata.
+  /// Compresses images (including HEIC/HEIF/JFIF -> JPEG) and strips EXIF GPS metadata.
   Future<String> uploadFileDirectly({
     required File file,
     required String endpoint,
     Map<String, dynamic>? payloadData,
     bool compress = true,
-    String imageContext = 'profile', // 'profile', 'jobs', 'banner', 'chats'
+    String imageContext =
+        'profile', // 'profile', 'avatar', 'jobs', 'banner', 'chats'
     bool isGetRequest = false,
   }) async {
     File fileToUpload = file;
@@ -67,22 +68,23 @@ class UploaderService {
       final isCompressibleImage = _isCompressibleImageExtension(ext);
 
       if (compress && isCompressibleImage) {
-        final isProfile = imageContext == 'profile';
-        final isBanner = imageContext == 'banner';
+        final ctx = imageContext.trim().toLowerCase();
+        final isAvatar = ctx == 'profile' || ctx == 'avatar';
+        final isBanner = ctx == 'banner';
 
-        final int targetDimension = isProfile ? 600 : 1920;
-        final int quality = isProfile ? 70 : (isBanner ? 90 : 80);
+        final int targetDimension = isAvatar ? 600 : 1920;
+        final int quality = isAvatar ? 70 : (isBanner ? 90 : 80);
 
         try {
           final baseName = _sanitizeBaseName(
             p.basenameWithoutExtension(originalName),
           );
-          finalFileName = '$baseName.jpg';
+          final compressedName = '$baseName.jpg';
 
           final tempDir = await getTemporaryDirectory();
           final targetPath = p.join(
             tempDir.path,
-            'upload_${DateTime.now().microsecondsSinceEpoch}_$finalFileName',
+            'upload_${DateTime.now().microsecondsSinceEpoch}_$compressedName',
           );
 
           final XFile? compressed =
@@ -98,8 +100,12 @@ class UploaderService {
               );
 
           if (compressed != null) {
-            tempCompressedFile = File(compressed.path);
-            fileToUpload = tempCompressedFile;
+            final candidate = File(compressed.path);
+            if (await candidate.exists() && await candidate.length() > 0) {
+              tempCompressedFile = candidate;
+              fileToUpload = candidate;
+              finalFileName = compressedName;
+            }
           }
         } catch (error) {
           if (kDebugMode) {
@@ -162,10 +168,8 @@ class UploaderService {
         uploadUrl,
         data: fileToUpload.openRead(),
         options: Options(
-          headers: {
-            Headers.contentLengthHeader: fileLength,
-            Headers.contentTypeHeader: mimeType,
-          },
+          contentType: mimeType,
+          headers: {Headers.contentLengthHeader: fileLength},
         ),
       );
 
@@ -178,6 +182,12 @@ class UploaderService {
     } on ApiException {
       rethrow;
     } on DioException catch (e) {
+      if (kDebugMode) {
+        log(
+          'MinIO/API upload DioException (${e.response?.statusCode}): ${e.response?.data ?? e.message}',
+          name: 'UploaderService',
+        );
+      }
       throw ApiException.fromDioException(e);
     } catch (e) {
       if (kDebugMode) {
@@ -202,6 +212,7 @@ class UploaderService {
     return ext == '.png' ||
         ext == '.jpg' ||
         ext == '.jpeg' ||
+        ext == '.jfif' ||
         ext == '.webp' ||
         ext == '.heic' ||
         ext == '.heif';
@@ -233,6 +244,7 @@ class UploaderService {
         return 'image/heif';
       case '.pdf':
         return 'application/pdf';
+      case '.jfif':
       default:
         return 'image/jpeg';
     }

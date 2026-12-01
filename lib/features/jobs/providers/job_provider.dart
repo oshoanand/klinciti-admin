@@ -1,17 +1,33 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/network/api_client.dart';
 import '../../../core/network/api_exceptions.dart';
+import '../../auth/providers/auth_provider.dart';
 import '../data/job_model.dart';
 
 typedef JsonMap = Map<String, dynamic>;
 typedef JobStatsMap = Map<String, int>;
 typedef JobModelList = List<JobModel>;
 
+bool _watchActiveAdminJobSession(Ref ref) {
+  final isAuthenticated = ref.watch(isAuthenticatedProvider);
+  final userId = ref.watch(
+    currentUserProvider.select((u) => u?['id']?.toString().trim()),
+  );
+  ref.watch(authSessionEpochProvider);
+  return isAuthenticated && userId != null && userId.isNotEmpty;
+}
+
 // ==========================================
-// 1. JOB STATS PROVIDER (Dashboard Counters)
+// 1. JOB STATS PROVIDER (Single Source of Truth)
 // ==========================================
 final jobStatsProvider = FutureProvider.autoDispose<JobStatsMap>((ref) async {
+  if (!_watchActiveAdminJobSession(ref)) {
+    return Completer<JobStatsMap>().future;
+  }
+
   final api = ref.watch(apiClientProvider);
   try {
     final response = await api.dio.get('/jobs/stats');
@@ -35,19 +51,8 @@ final jobStatsProvider = FutureProvider.autoDispose<JobStatsMap>((ref) async {
       'CANCELLED': parseCount('CANCELLED'),
       'REFUSED': parseCount('REFUSED'),
     };
-  } catch (_) {
-    return const {
-      'SLA_BREACHED': 0,
-      'PENDING': 0,
-      'ACCEPTED': 0,
-      'ONGOING': 0,
-      'DISPUTED': 0,
-      'COMPLETED': 0,
-      'PAYMENT_PENDING': 0,
-      'PAID': 0,
-      'CANCELLED': 0,
-      'REFUSED': 0,
-    };
+  } catch (e) {
+    throw ApiException.fromDioException(e);
   }
 });
 
@@ -59,20 +64,37 @@ final jobsListProvider = AsyncNotifierProvider.autoDispose
 
 class JobsListNotifier
     extends AutoDisposeFamilyAsyncNotifier<JobModelList, String?> {
+  static const int _limit = 20;
+
   int _page = 1;
-  final int _limit = 20;
   bool _hasMore = true;
   bool _isFetchingMore = false;
+  int _generation = 0;
 
   bool get hasMore => _hasMore;
   bool get isFetchingMore => _isFetchingMore;
 
   @override
   Future<JobModelList> build(String? arg) async {
+    final gen = ++_generation;
     _page = 1;
     _hasMore = true;
     _isFetchingMore = false;
-    return _fetchPage(1);
+
+    ref.onDispose(() {
+      _generation++;
+    });
+
+    if (!_watchActiveAdminJobSession(ref)) {
+      _hasMore = false;
+      return Completer<JobModelList>().future;
+    }
+
+    final jobs = await _fetchPage(1);
+    if (gen != _generation) {
+      return Completer<JobModelList>().future;
+    }
+    return jobs;
   }
 
   Future<JobModelList> _fetchPage(int pageIndex) async {
@@ -104,14 +126,15 @@ class JobsListNotifier
       final meta = (raw is Map && raw['meta'] is Map)
           ? JsonMap.from(raw['meta'] as Map)
           : JsonMap();
-      final int total = int.tryParse((meta['total'] ?? 0).toString()) ?? 0;
+      final int? total = int.tryParse((meta['total'] ?? '').toString());
 
       final jobs = data
           .whereType()
           .map((json) => JobModel.fromJson(JsonMap.from(json)))
           .toList();
 
-      if (pageIndex * _limit >= total || jobs.length < _limit) {
+      if ((total != null && total >= 0 && pageIndex * _limit >= total) ||
+          jobs.length < _limit) {
         _hasMore = false;
       }
 
@@ -127,17 +150,28 @@ class JobsListNotifier
       return;
     }
 
+    final gen = _generation;
     _isFetchingMore = true;
     final nextPage = _page + 1;
 
     try {
       final newJobs = await _fetchPage(nextPage);
+      if (gen != _generation) return;
+
+      final latest = state.valueOrNull ?? currentList;
+      final existingIds = latest.map((j) => j.id).toSet();
+      final uniqueNew = newJobs
+          .where((j) => !existingIds.contains(j.id))
+          .toList();
+
       _page = nextPage;
-      state = AsyncData([...currentList, ...newJobs]);
+      state = AsyncData([...latest, ...uniqueNew]);
     } catch (_) {
       // Keep current `_page` so scrolling again can retry
     } finally {
-      _isFetchingMore = false;
+      if (gen == _generation) {
+        _isFetchingMore = false;
+      }
     }
   }
 }

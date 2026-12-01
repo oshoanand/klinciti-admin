@@ -1,20 +1,35 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../../../core/network/api_client.dart';
 import '../../../core/network/api_exceptions.dart';
+import '../../auth/providers/auth_provider.dart';
 import '../data/worker_model.dart';
 
 typedef JsonMap = Map<String, dynamic>;
 typedef StatsMap = Map<String, int>;
 typedef WorkerModelList = List<WorkerModel>;
 
+bool _watchActiveAdminSession(Ref ref) {
+  final isAuthenticated = ref.watch(isAuthenticatedProvider);
+  final userId = ref.watch(
+    currentUserProvider.select((u) => u?['id']?.toString().trim()),
+  );
+  ref.watch(authSessionEpochProvider);
+  return isAuthenticated && userId != null && userId.isNotEmpty;
+}
+
 // ==========================================
 // 1. WORKER STATS PROVIDER
 // ==========================================
 final workerStatsProvider = FutureProvider.autoDispose<StatsMap>((ref) async {
+  if (!_watchActiveAdminSession(ref)) {
+    return Completer<StatsMap>().future;
+  }
+
   final api = ref.watch(apiClientProvider);
   try {
-    // Expected backend response: { "data": { "PENDING_MODERATION": 5, "ACTIVE": 12, "BLOCKED": 2, "REJECTED": 1 } }
     final response = await api.dio.get('/workers/admin/stats');
     final raw = response.data;
     final JsonMap data = (raw is Map && raw['data'] is Map)
@@ -28,13 +43,8 @@ final workerStatsProvider = FutureProvider.autoDispose<StatsMap>((ref) async {
       'BLOCKED': int.tryParse((data['BLOCKED'] ?? 0).toString()) ?? 0,
       'REJECTED': int.tryParse((data['REJECTED'] ?? 0).toString()) ?? 0,
     };
-  } catch (_) {
-    return const {
-      'PENDING_MODERATION': 0,
-      'ACTIVE': 0,
-      'BLOCKED': 0,
-      'REJECTED': 0,
-    };
+  } catch (e) {
+    throw ApiException.fromDioException(e);
   }
 });
 
@@ -48,17 +58,16 @@ class WorkerFilter {
   const WorkerFilter({this.authStatus, this.moderationStatus});
 
   JsonMap toQueryParameters({required int page, required int limit}) {
+    final cleanAuth = authStatus?.trim();
+    final cleanMod = moderationStatus?.trim();
     return {
       'page': page,
       'limit': limit,
-      if (authStatus != null && authStatus!.trim().isNotEmpty)
-        'authStatus': authStatus!.trim(),
-      if (moderationStatus != null && moderationStatus!.trim().isNotEmpty)
-        'moderationStatus': moderationStatus!.trim(),
+      if (cleanAuth != null && cleanAuth.isNotEmpty) 'authStatus': cleanAuth,
+      if (cleanMod != null && cleanMod.isNotEmpty) 'moderationStatus': cleanMod,
     };
   }
 
-  // Prevents infinite Riverpod `.family` rebuild loops!
   @override
   bool operator ==(Object other) =>
       identical(this, other) ||
@@ -78,20 +87,37 @@ final workersListProvider = AsyncNotifierProvider.autoDispose
 
 class WorkersListNotifier
     extends AutoDisposeFamilyAsyncNotifier<WorkerModelList, WorkerFilter> {
+  static const int _limit = 20;
+
   int _page = 1;
-  final int _limit = 20;
   bool _hasMore = true;
   bool _isFetchingMore = false;
+  int _generation = 0;
 
   bool get hasMore => _hasMore;
   bool get isFetchingMore => _isFetchingMore;
 
   @override
   Future<WorkerModelList> build(WorkerFilter arg) async {
+    final gen = ++_generation;
     _page = 1;
     _hasMore = true;
     _isFetchingMore = false;
-    return _fetchPage(1);
+
+    ref.onDispose(() {
+      _generation++;
+    });
+
+    if (!_watchActiveAdminSession(ref)) {
+      _hasMore = false;
+      return Completer<WorkerModelList>().future;
+    }
+
+    final workers = await _fetchPage(1);
+    if (gen != _generation) {
+      return Completer<WorkerModelList>().future;
+    }
+    return workers;
   }
 
   Future<WorkerModelList> _fetchPage(int pageIndex) async {
@@ -110,14 +136,15 @@ class WorkersListNotifier
       final meta = (raw is Map && raw['meta'] is Map)
           ? JsonMap.from(raw['meta'] as Map)
           : JsonMap();
-      final int total = int.tryParse((meta['total'] ?? 0).toString()) ?? 0;
+      final int? total = int.tryParse((meta['total'] ?? '').toString());
 
       final workers = data
           .whereType()
           .map((json) => WorkerModel.fromJson(JsonMap.from(json)))
           .toList();
 
-      if (pageIndex * _limit >= total || workers.length < _limit) {
+      if ((total != null && total >= 0 && pageIndex * _limit >= total) ||
+          workers.length < _limit) {
         _hasMore = false;
       }
 
@@ -133,17 +160,29 @@ class WorkersListNotifier
       return;
     }
 
+    final gen = _generation;
     _isFetchingMore = true;
     final nextPage = _page + 1;
 
     try {
       final newWorkers = await _fetchPage(nextPage);
+      if (gen != _generation) return;
+
+      final latest = state.valueOrNull ?? currentList;
+      final existingIds = latest.map((w) => w.id).toSet();
+      final uniqueNew = newWorkers
+          .where((w) => !existingIds.contains(w.id))
+          .toList();
+
       _page = nextPage;
-      state = AsyncData([...currentList, ...newWorkers]);
+      // Re-emit even if uniqueNew is empty so the bottom spinner hides when _hasMore flips false
+      state = AsyncData([...latest, ...uniqueNew]);
     } catch (_) {
-      // Keep current `_page` so user can retry scrolling
+      // Keep current `_page` so admin can retry scrolling
     } finally {
-      _isFetchingMore = false;
+      if (gen == _generation) {
+        _isFetchingMore = false;
+      }
     }
   }
 }
@@ -153,14 +192,22 @@ class WorkersListNotifier
 // ==========================================
 final workerDetailProvider = FutureProvider.autoDispose
     .family<WorkerModel, String>((ref, workerId) async {
+      final cleanId = workerId.trim();
+      if (!_watchActiveAdminSession(ref) || cleanId.isEmpty) {
+        return Completer<WorkerModel>().future;
+      }
+
       try {
         final api = ref.watch(apiClientProvider);
-        final response = await api.dio.get('/workers/admin/$workerId');
+        final response = await api.dio.get('/workers/admin/$cleanId');
 
         final raw = response.data;
-        final JsonMap workerMap = (raw is Map && raw['data'] is Map)
+        if (raw is! Map) {
+          throw ApiException('Некорректный ответ сервера при загрузке анкеты');
+        }
+        final JsonMap workerMap = (raw['data'] is Map)
             ? JsonMap.from(raw['data'] as Map)
-            : JsonMap.from(raw as Map);
+            : JsonMap.from(raw);
 
         return WorkerModel.fromJson(workerMap);
       } catch (e) {

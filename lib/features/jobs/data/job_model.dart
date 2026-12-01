@@ -17,6 +17,7 @@ class JobModel {
   final String? pickupAddress;
   final String status;
   final String paymentStatus;
+  final String paymentMethod; // 'CARD' | 'CASH' | 'B2B'
 
   // Customer Details
   final String? customerName;
@@ -53,6 +54,7 @@ class JobModel {
     this.pickupAddress,
     required this.status,
     this.paymentStatus = 'PENDING',
+    this.paymentMethod = 'CARD',
     this.customerName,
     this.customerMobile,
     this.customerImage,
@@ -72,15 +74,23 @@ class JobModel {
     this.completionPhotos = const [],
   });
 
-  /// True if the job is still unassigned and waiting in PENDING status
   bool get isWaitingForWorker =>
       status == 'PENDING' && (workerId == null || workerId!.trim().isEmpty);
 
-  /// Elapsed time since the customer created the order
+  bool get isCashJob =>
+      paymentMethod == 'CASH' ||
+      paymentStatus == 'CASH_DUE' ||
+      paymentStatus == 'CASH_CONFIRMED';
+
+  bool get isPaid =>
+      paymentStatus == 'PAID' ||
+      paymentStatus == 'CAPTURED' ||
+      paymentStatus == 'AUTHORIZED' ||
+      paymentStatus == 'CASH_CONFIRMED';
+
   Duration get waitingDuration =>
       DateTime.now().difference(createdAt.toLocal());
 
-  /// Industry-standard SLA thresholds for unassigned service jobs
   SlaAlertLevel get slaLevel {
     if (!isWaitingForWorker) return SlaAlertLevel.normal;
     final mins = waitingDuration.inMinutes;
@@ -92,16 +102,26 @@ class JobModel {
   bool get isSlaBreached =>
       slaLevel == SlaAlertLevel.warning || slaLevel == SlaAlertLevel.critical;
 
+  static String? _cleanString(dynamic value) {
+    if (value == null) return null;
+    final trimmed = value.toString().trim();
+    if (trimmed.isEmpty || trimmed.toLowerCase() == 'null') return null;
+    return trimmed;
+  }
+
   factory JobModel.fromJson(JsonMap json) {
     final rawSubIds = json['subcategory_ids'] ?? json['subcategoryIds'];
     final StringList parsedSubIds = rawSubIds is List
-        ? rawSubIds.map((e) => e.toString()).where((s) => s.isNotEmpty).toList()
+        ? rawSubIds
+              .map((e) => e?.toString().trim() ?? '')
+              .where((s) => s.isNotEmpty)
+              .toList()
         : const [];
 
     final rawPhotos = json['photos'] ?? json['jobs_photos'];
     final StringList parsedPhotos = rawPhotos is List
         ? rawPhotos
-              .map((e) => e.toString().trim())
+              .map((e) => e?.toString().trim() ?? '')
               .where((s) => s.isNotEmpty)
               .toList()
         : const [];
@@ -110,7 +130,7 @@ class JobModel {
         json['completion_photos'] ?? json['completionPhotos'];
     final StringList parsedCompletionPhotos = rawCompletionPhotos is List
         ? rawCompletionPhotos
-              .map((e) => e.toString().trim())
+              .map((e) => e?.toString().trim() ?? '')
               .where((s) => s.isNotEmpty)
               .toList()
         : const [];
@@ -118,61 +138,74 @@ class JobModel {
     final rawSubName = json['subcategory_name'] ?? json['subcategoryName'];
     String? normalizedSubName;
     if (rawSubName is List) {
-      normalizedSubName = rawSubName.map((e) => e.toString()).join(', ');
-    } else if (rawSubName != null) {
-      normalizedSubName = rawSubName.toString();
+      final joined = rawSubName
+          .map((e) => e?.toString().trim() ?? '')
+          .where((s) => s.isNotEmpty)
+          .join(', ');
+      if (joined.isNotEmpty) normalizedSubName = joined;
+    } else {
+      normalizedSubName = _cleanString(rawSubName);
     }
 
+    final createdRaw = _cleanString(json['created_at'] ?? json['createdAt']);
+    final completedRaw = _cleanString(
+      json['completed_at'] ?? json['completedAt'],
+    );
+    final broadcastRaw = _cleanString(
+      json['last_broadcast_at'] ?? json['lastBroadcastAt'],
+    );
+
     return JobModel(
-      id: json['id']?.toString() ?? '',
-      customerId: (json['customer_id'] ?? json['customerId'])?.toString(),
-      description: json['description']?.toString(),
+      id: (json['id'] ?? '').toString().trim(),
+      customerId: _cleanString(json['customer_id'] ?? json['customerId']),
+      description: _cleanString(json['description']),
       budget: json['budget'] != null
           ? num.tryParse(json['budget'].toString())
           : null,
-      city: json['city']?.toString(),
-      timing: json['timing']?.toString(),
-      pickupAddress: (json['pickup_address'] ?? json['pickupAddress'])
-          ?.toString(),
-      status: json['status']?.toString() ?? 'PENDING',
+      city: _cleanString(json['city']),
+      timing: _cleanString(json['timing']),
+      pickupAddress: _cleanString(
+        json['pickup_address'] ?? json['pickupAddress'],
+      ),
+      status: (_cleanString(json['status']) ?? 'PENDING').toUpperCase(),
       paymentStatus:
-          (json['payment_status'] ?? json['paymentStatus'] ?? 'PENDING')
-              .toString(),
+          (_cleanString(json['payment_status'] ?? json['paymentStatus']) ??
+                  'PENDING')
+              .toUpperCase(),
+      paymentMethod:
+          (_cleanString(json['payment_method'] ?? json['paymentMethod']) ??
+                  'CARD')
+              .toUpperCase(),
 
-      customerName: (json['customer_name'] ?? json['customerName'])?.toString(),
-      customerMobile: (json['customer_mobile'] ?? json['customerMobile'])
-          ?.toString(),
-      customerImage: (json['customer_image'] ?? json['customerImage'])
-          ?.toString(),
+      customerName: _cleanString(json['customer_name'] ?? json['customerName']),
+      customerMobile: _cleanString(
+        json['customer_mobile'] ?? json['customerMobile'],
+      ),
+      customerImage: _cleanString(
+        json['customer_image'] ?? json['customerImage'],
+      ),
 
-      workerId: (json['worker_id'] ?? json['workerId'])?.toString(),
-      workerName: (json['worker_name'] ?? json['workerName'])?.toString(),
-      workerMobile: (json['worker_mobile'] ?? json['workerMobile'])?.toString(),
-      workerImage: (json['worker_image'] ?? json['workerImage'])?.toString(),
+      workerId: _cleanString(json['worker_id'] ?? json['workerId']),
+      workerName: _cleanString(json['worker_name'] ?? json['workerName']),
+      workerMobile: _cleanString(json['worker_mobile'] ?? json['workerMobile']),
+      workerImage: _cleanString(json['worker_image'] ?? json['workerImage']),
 
-      categoryId: (json['category_id'] ?? json['categoryId'])?.toString(),
-      categoryName: (json['category_name'] ?? json['categoryName'])?.toString(),
-      subcategoryId: (json['subcategory_id'] ?? json['subcategoryId'])
-          ?.toString(),
+      categoryId: _cleanString(json['category_id'] ?? json['categoryId']),
+      categoryName: _cleanString(json['category_name'] ?? json['categoryName']),
+      subcategoryId: _cleanString(
+        json['subcategory_id'] ?? json['subcategoryId'],
+      ),
       subcategoryIds: parsedSubIds,
       subcategoryName: normalizedSubName,
 
-      createdAt: (json['created_at'] ?? json['createdAt']) != null
-          ? DateTime.tryParse(
-                  (json['created_at'] ?? json['createdAt']).toString(),
-                ) ??
-                DateTime.now()
-          : DateTime.now(),
-      completedAt: (json['completed_at'] ?? json['completedAt']) != null
-          ? DateTime.tryParse(
-              (json['completed_at'] ?? json['completedAt']).toString(),
-            )
+      createdAt:
+          (createdRaw != null ? DateTime.tryParse(createdRaw) : null) ??
+          DateTime.now(),
+      completedAt: completedRaw != null
+          ? DateTime.tryParse(completedRaw)
           : null,
-      lastBroadcastAt:
-          (json['last_broadcast_at'] ?? json['lastBroadcastAt']) != null
-          ? DateTime.tryParse(
-              (json['last_broadcast_at'] ?? json['lastBroadcastAt']).toString(),
-            )
+      lastBroadcastAt: broadcastRaw != null
+          ? DateTime.tryParse(broadcastRaw)
           : null,
 
       photos: parsedPhotos,

@@ -8,6 +8,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import '../../../core/network/api_client.dart';
 import '../../../core/network/api_exceptions.dart';
+import '../../../core/router/route_names.dart';
 import '../../chat/data/chat_repository.dart';
 import '../data/worker_model.dart';
 import '../providers/workers_provider.dart';
@@ -38,6 +39,22 @@ class WorkerDetailScreen extends ConsumerStatefulWidget {
 
 class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
   bool _isProcessing = false;
+  bool _isStartingChat = false;
+
+  Future<void> _safeRefresh() async {
+    ref.invalidate(workerDetailProvider(widget.workerId));
+    try {
+      await ref.read(workerDetailProvider(widget.workerId).future);
+    } catch (_) {
+      // Error UI is handled by workerAsync.when
+    }
+  }
+
+  void _invalidateWorkerCaches() {
+    ref.invalidate(workerDetailProvider(widget.workerId));
+    ref.invalidate(workerStatsProvider);
+    ref.invalidate(workersListProvider);
+  }
 
   // ==========================================
   // HARDWARE INTEGRATIONS & CLIPBOARD
@@ -53,30 +70,46 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('Unable to open dialer on this device')),
+          const SnackBar(
+            content: Text('Не удалось открыть телефонный набор'),
+            backgroundColor: Colors.red,
+          ),
         );
       }
     }
   }
 
-  Future<void> _startChat() async {
+  Future<void> _startChat(WorkerModel worker) async {
+    if (_isStartingChat) return;
+    setState(() => _isStartingChat = true);
+
     try {
       final session = await ref
           .read(chatRepositoryProvider)
           .initiateChat(widget.workerId);
-      if (mounted) {
-        context.push('/chat/${session.id}/${widget.workerId}');
-      }
+      if (!mounted) return;
+
+      final uri = Uri(
+        path: '${AppRoutes.chatDetail}/${session.id}/${widget.workerId}',
+        queryParameters: {
+          'partnerName': worker.fullName,
+          if (worker.avatarUrl != null && worker.avatarUrl!.isNotEmpty)
+            'partnerAvatar': worker.avatarUrl!,
+        },
+      );
+      context.push(uri.toString());
     } catch (e) {
       if (mounted) {
         final msg = ApiException.fromDioException(e).message;
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(
-            content: Text('Error creating chat: $msg'),
+            content: Text('Не удалось открыть чат: $msg'),
             backgroundColor: Colors.red,
           ),
         );
       }
+    } finally {
+      if (mounted) setState(() => _isStartingChat = false);
     }
   }
 
@@ -93,8 +126,46 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
   // ==========================================
   // API MUTATIONS
   // ==========================================
+  Future<void> _confirmAndApprove(WorkerModel worker) async {
+    final missingRequiredKyc =
+        (worker.idDocumentFrontUrl == null ||
+            worker.idDocumentFrontUrl!.isEmpty) ||
+        (worker.selfieWithIdUrl == null || worker.selfieWithIdUrl!.isEmpty);
+
+    if (missingRequiredKyc) {
+      final proceed = await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('Не все документы загружены'),
+          content: const Text(
+            'У мастера отсутствуют обязательные фото паспорта или селфи с паспортом. Все равно одобрить анкету?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Отмена'),
+            ),
+            ElevatedButton(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.green,
+                foregroundColor: Colors.white,
+              ),
+              onPressed: () => Navigator.pop(ctx, true),
+              child: const Text('Одобрить'),
+            ),
+          ],
+        ),
+      );
+      if (proceed != true || !mounted) return;
+    }
+
+    await _updateModeration('APPROVED');
+  }
+
   Future<void> _updateModeration(String status, {String? reason}) async {
+    if (_isProcessing) return;
     setState(() => _isProcessing = true);
+
     try {
       final api = ref.read(apiClientProvider);
 
@@ -106,7 +177,7 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
         },
       );
 
-      // If approving, also ensure AUTH status is ACTIVE
+      // Ensure ACTIVE auth status upon approval
       if (status == 'APPROVED') {
         await api.dio.patch(
           '/workers/admin/${widget.workerId}/auth-status',
@@ -114,21 +185,19 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
         );
       }
 
-      ref.invalidate(workerDetailProvider(widget.workerId));
-      ref.invalidate(workerStatsProvider);
+      if (!mounted) return;
+      _invalidateWorkerCaches();
 
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              status == 'APPROVED'
-                  ? 'Анкета мастера успешно одобрена'
-                  : 'Анкета мастера отклонена',
-            ),
-            backgroundColor: status == 'APPROVED' ? Colors.green : Colors.red,
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            status == 'APPROVED'
+                ? 'Анкета мастера успешно одобрена'
+                : 'Анкета мастера отклонена',
           ),
-        );
-      }
+          backgroundColor: status == 'APPROVED' ? Colors.green : Colors.red,
+        ),
+      );
     } catch (e) {
       if (mounted) {
         final msg = ApiException.fromDioException(e).message;
@@ -140,14 +209,50 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
         );
       }
     } finally {
-      if (mounted) {
-        setState(() => _isProcessing = false);
-      }
+      if (mounted) setState(() => _isProcessing = false);
     }
   }
 
+  Future<void> _confirmAndUpdateAuthStatus(String status) async {
+    if (_isProcessing) return;
+
+    final isBlocking = status == 'BLOCKED';
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(
+          isBlocking ? 'Заблокировать мастера?' : 'Разблокировать мастера?',
+        ),
+        content: Text(
+          isBlocking
+              ? 'Мастер потеряет доступ к приложению и не сможет принимать заказы.'
+              : 'Доступ мастера к приложению будет восстановлен.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Отмена'),
+          ),
+          ElevatedButton(
+            style: ElevatedButton.styleFrom(
+              backgroundColor: isBlocking ? Colors.red : Colors.green,
+              foregroundColor: Colors.white,
+            ),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(isBlocking ? 'Заблокировать' : 'Разблокировать'),
+          ),
+        ],
+      ),
+    );
+
+    if (confirmed != true || !mounted) return;
+    await _updateAuthStatus(status);
+  }
+
   Future<void> _updateAuthStatus(String status) async {
+    if (_isProcessing) return;
     setState(() => _isProcessing = true);
+
     try {
       await ref
           .read(apiClientProvider)
@@ -157,21 +262,19 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
             data: {'authStatus': status},
           );
 
-      ref.invalidate(workerDetailProvider(widget.workerId));
-      ref.invalidate(workerStatsProvider);
+      if (!mounted) return;
+      _invalidateWorkerCaches();
 
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              status == 'BLOCKED'
-                  ? 'Мастер заблокирован'
-                  : 'Мастер разблокирован',
-            ),
-            backgroundColor: status == 'BLOCKED' ? Colors.red : Colors.green,
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            status == 'BLOCKED'
+                ? 'Мастер заблокирован'
+                : 'Мастер разблокирован',
           ),
-        );
-      }
+          backgroundColor: status == 'BLOCKED' ? Colors.red : Colors.green,
+        ),
+      );
     } catch (e) {
       if (mounted) {
         final msg = ApiException.fromDioException(e).message;
@@ -183,83 +286,42 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
         );
       }
     } finally {
-      if (mounted) {
-        setState(() => _isProcessing = false);
-      }
+      if (mounted) setState(() => _isProcessing = false);
     }
   }
 
   // ==========================================
   // REJECTION DIALOG & DOCUMENT VIEWER
   // ==========================================
-  void _showRejectDialog() {
-    final controller = TextEditingController();
-    showDialog(
+  Future<void> _showRejectDialog() async {
+    final reason = await showDialog<String>(
       context: context,
-      builder: (dialogContext) => AlertDialog(
-        title: const Text('Причина отказа'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            const Text(
-              'Опишите, какие данные или фото документов необходимо исправить:',
-              style: TextStyle(fontSize: 13, color: Colors.grey),
-            ),
-            const SizedBox(height: 12),
-            TextField(
-              controller: controller,
-              autofocus: true,
-              decoration: InputDecoration(
-                hintText:
-                    'Например: Размытое фото главной страницы паспорта...',
-                border: OutlineInputBorder(
-                  borderRadius: BorderRadius.circular(12),
-                ),
-              ),
-              maxLines: 3,
-            ),
-          ],
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogContext),
-            child: const Text('Отмена'),
-          ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
-            onPressed: () {
-              final reason = controller.text.trim();
-              if (reason.isEmpty) {
-                ScaffoldMessenger.of(context).showSnackBar(
-                  const SnackBar(
-                    content: Text('Укажите причину отказа'),
-                    backgroundColor: Colors.red,
-                  ),
-                );
-                return;
-              }
-              Navigator.pop(dialogContext);
-              _updateModeration('REJECTED', reason: reason);
-            },
-            child: const Text(
-              'Отклонить',
-              style: TextStyle(color: Colors.white),
-            ),
-          ),
-        ],
+      builder: (_) => const _RejectReasonDialog(),
+    );
+
+    if (reason != null && reason.trim().isNotEmpty && mounted) {
+      await _updateModeration('REJECTED', reason: reason.trim());
+    }
+  }
+
+  void _openDocumentViewer(String title, String imageUrl) {
+    Navigator.of(context, rootNavigator: true).push(
+      MaterialPageRoute(
+        fullscreenDialog: true,
+        builder: (_) =>
+            _FullScreenDocumentViewer(title: title, imageUrl: imageUrl),
       ),
     );
   }
 
-  void _openDocumentViewer(String title, String imageUrl) {
-    Navigator.of(context).push(
-      MaterialPageRoute(
-        fullscreenDialog: true,
-        builder: (ctx) =>
-            _FullScreenDocumentViewer(title: title, imageUrl: imageUrl),
-      ),
-    );
+  int _calculateExactAge(DateTime dob) {
+    final now = DateTime.now();
+    int age = now.year - dob.year;
+    if (now.month < dob.month ||
+        (now.month == dob.month && now.day < dob.day)) {
+      age--;
+    }
+    return age < 0 ? 0 : age;
   }
 
   // ==========================================
@@ -268,11 +330,26 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
   @override
   Widget build(BuildContext context) {
     final workerAsync = ref.watch(workerDetailProvider(widget.workerId));
+    final currentWorker = workerAsync.valueOrNull;
 
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
       appBar: AppBar(
-        title: const Text('Анкета мастера'),
+        leading: IconButton(
+          icon: const Icon(LucideIcons.arrow_left, color: Color(0xFF0F172A)),
+          onPressed: () {
+            if (context.canPop()) {
+              context.pop();
+            } else {
+              context.go(AppRoutes.workers);
+            }
+          },
+        ),
+        title: const Text(
+          'Анкета мастера',
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
         backgroundColor: Colors.white,
         surfaceTintColor: Colors.white,
         elevation: 0,
@@ -280,26 +357,23 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
           IconButton(
             icon: const Icon(LucideIcons.refresh_cw, size: 18),
             tooltip: 'Обновить',
-            onPressed: () =>
-                ref.invalidate(workerDetailProvider(widget.workerId)),
+            onPressed: _safeRefresh,
           ),
-          if (workerAsync.valueOrNull != null &&
-              workerAsync.valueOrNull!.authStatus == 'ACTIVE')
+          if (currentWorker != null && currentWorker.authStatus == 'ACTIVE')
             IconButton(
               icon: const Icon(LucideIcons.ban, color: Colors.red),
               tooltip: 'Заблокировать доступ',
               onPressed: _isProcessing
                   ? null
-                  : () => _updateAuthStatus('BLOCKED'),
+                  : () => _confirmAndUpdateAuthStatus('BLOCKED'),
             ),
-          if (workerAsync.valueOrNull != null &&
-              workerAsync.valueOrNull!.authStatus == 'BLOCKED')
+          if (currentWorker != null && currentWorker.authStatus == 'BLOCKED')
             IconButton(
               icon: const Icon(LucideIcons.lock_open, color: Colors.green),
               tooltip: 'Разблокировать доступ',
               onPressed: _isProcessing
                   ? null
-                  : () => _updateAuthStatus('ACTIVE'),
+                  : () => _confirmAndUpdateAuthStatus('ACTIVE'),
             ),
         ],
       ),
@@ -318,13 +392,12 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
                 ),
                 const SizedBox(height: 12),
                 Text(
-                  'Ошибка загрузки профиля: $err',
+                  'Ошибка загрузки профиля: ${ApiException.fromDioException(err).message}',
                   textAlign: TextAlign.center,
                 ),
                 const SizedBox(height: 12),
                 OutlinedButton.icon(
-                  onPressed: () =>
-                      ref.invalidate(workerDetailProvider(widget.workerId)),
+                  onPressed: _safeRefresh,
                   icon: const Icon(LucideIcons.refresh_cw, size: 16),
                   label: const Text('Повторить'),
                 ),
@@ -333,19 +406,15 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
           ),
         ),
         data: (worker) => RefreshIndicator(
-          onRefresh: () async {
-            ref.invalidate(workerDetailProvider(widget.workerId));
-          },
+          onRefresh: _safeRefresh,
           child: SingleChildScrollView(
             physics: const AlwaysScrollableScrollPhysics(),
             padding: const EdgeInsets.all(16),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                // 1. HEADER CARD (Avatar, Name, Status Badges, Contact & Stats)
                 _buildHeaderCard(worker),
 
-                // 2. REJECTION REASON BANNER (if REJECTED)
                 if (worker.moderationStatus == 'REJECTED' &&
                     worker.rejectionReason != null &&
                     worker.rejectionReason!.trim().isNotEmpty) ...[
@@ -353,11 +422,9 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
                   _buildRejectionBanner(worker.rejectionReason!),
                 ],
 
-                // 3. MODERATION ACTION PANEL
                 const SizedBox(height: 20),
                 _buildModerationActionCard(worker),
 
-                // 4. STEP 1 & PERSONAL DETAILS
                 const SizedBox(height: 24),
                 _buildSectionHeader(
                   icon: LucideIcons.user_check,
@@ -366,7 +433,6 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
                 const SizedBox(height: 8),
                 _buildPersonalDetailsCard(worker),
 
-                // 5. STEP 2: LEGAL & PROFESSIONAL INFO
                 const SizedBox(height: 24),
                 _buildSectionHeader(
                   icon: LucideIcons.briefcase,
@@ -375,7 +441,6 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
                 const SizedBox(height: 8),
                 _buildProfessionalCard(worker),
 
-                // 6. STEP 2: VEHICLE / TRANSPORT INFO
                 const SizedBox(height: 24),
                 _buildSectionHeader(
                   icon: LucideIcons.car,
@@ -384,7 +449,6 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
                 const SizedBox(height: 8),
                 _buildTransportCard(worker),
 
-                // 7. STEP 3: KYC & UPLOADED DOCUMENTS
                 const SizedBox(height: 24),
                 _buildSectionHeader(
                   icon: LucideIcons.shield_check,
@@ -393,7 +457,6 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
                 const SizedBox(height: 8),
                 _buildKycDocumentsSection(worker),
 
-                // 8. STEP 4: FINANCIAL & PAYOUT DETAILS
                 const SizedBox(height: 24),
                 _buildSectionHeader(
                   icon: LucideIcons.landmark,
@@ -417,6 +480,7 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
   Widget _buildHeaderCard(WorkerModel worker) {
     final hasAvatar =
         worker.avatarUrl != null && worker.avatarUrl!.trim().isNotEmpty;
+    final hasPhone = worker.mobile != null && worker.mobile!.trim().isNotEmpty;
 
     return Container(
       padding: const EdgeInsets.all(20),
@@ -441,8 +505,9 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
               radius: 44,
               backgroundColor: Colors.grey.shade100,
               backgroundImage: hasAvatar
-                  ? NetworkImage(worker.avatarUrl!)
+                  ? ResizeImage(NetworkImage(worker.avatarUrl!), width: 200)
                   : null,
+              onBackgroundImageError: hasAvatar ? (_, __) {} : null,
               child: !hasAvatar
                   ? const Icon(LucideIcons.user, size: 42, color: Colors.grey)
                   : null,
@@ -467,12 +532,12 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
             const SizedBox(height: 2),
             Text(
               worker.email!,
+              textAlign: TextAlign.center,
               style: const TextStyle(color: Colors.grey, fontSize: 13),
             ),
           ],
           const SizedBox(height: 12),
 
-          // Status Badges Row
           Wrap(
             spacing: 8,
             runSpacing: 8,
@@ -490,38 +555,70 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
                     ? Colors.green
                     : Colors.red,
               ),
+              if (worker.isDualRole)
+                _buildStatusChip(
+                  label: 'Клиент + Мастер',
+                  color: const Color(0xFF4338CA),
+                ),
+              if (!worker.onboardingCompleted)
+                _buildStatusChip(
+                  label: 'Анкета не завершена',
+                  color: Colors.orange.shade800,
+                ),
             ],
           ),
           const SizedBox(height: 16),
 
-          // Communication Buttons
           Row(
-            mainAxisAlignment: MainAxisAlignment.center,
             children: [
-              ElevatedButton.icon(
-                onPressed: () => _makeCall(worker.mobile),
-                icon: const Icon(LucideIcons.phone, size: 18),
-                label: const Text('Позвонить'),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.green.shade50,
-                  foregroundColor: Colors.green.shade800,
-                  elevation: 0,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
+              Expanded(
+                child: ElevatedButton.icon(
+                  onPressed: hasPhone ? () => _makeCall(worker.mobile) : null,
+                  icon: const Icon(LucideIcons.phone, size: 18),
+                  label: const FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text('Позвонить', maxLines: 1),
+                  ),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.green.shade50,
+                    foregroundColor: Colors.green.shade800,
+                    elevation: 0,
+                    padding: const EdgeInsets.symmetric(
+                      vertical: 12,
+                      horizontal: 10,
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
                   ),
                 ),
               ),
               const SizedBox(width: 12),
-              ElevatedButton.icon(
-                onPressed: _startChat,
-                icon: const Icon(LucideIcons.message_circle, size: 18),
-                label: const Text('Написать'),
-                style: ElevatedButton.styleFrom(
-                  backgroundColor: Colors.blue.shade50,
-                  foregroundColor: Colors.blue.shade800,
-                  elevation: 0,
-                  shape: RoundedRectangleBorder(
-                    borderRadius: BorderRadius.circular(12),
+              Expanded(
+                child: ElevatedButton.icon(
+                  onPressed: _isStartingChat ? null : () => _startChat(worker),
+                  icon: _isStartingChat
+                      ? const SizedBox(
+                          width: 16,
+                          height: 16,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(LucideIcons.message_circle, size: 18),
+                  label: const FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text('Написать', maxLines: 1),
+                  ),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: Colors.blue.shade50,
+                    foregroundColor: Colors.blue.shade800,
+                    elevation: 0,
+                    padding: const EdgeInsets.symmetric(
+                      vertical: 12,
+                      horizontal: 10,
+                    ),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
                   ),
                 ),
               ),
@@ -529,27 +626,31 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
           ),
           const Divider(height: 32),
 
-          // Aggregated Stats Row
           Row(
-            mainAxisAlignment: MainAxisAlignment.spaceAround,
             children: [
-              _buildStat(
-                'Рейтинг',
-                worker.rating.toStringAsFixed(1),
-                LucideIcons.star,
-                Colors.amber,
+              Expanded(
+                child: _buildStat(
+                  'Рейтинг',
+                  worker.rating.toStringAsFixed(1),
+                  LucideIcons.star,
+                  Colors.amber,
+                ),
               ),
-              _buildStat(
-                'Выполнено',
-                worker.totalJobsCompleted.toString(),
-                LucideIcons.circle_check,
-                Colors.green,
+              Expanded(
+                child: _buildStat(
+                  'Выполнено',
+                  worker.totalJobsCompleted.toString(),
+                  LucideIcons.circle_check,
+                  Colors.green,
+                ),
               ),
-              _buildStat(
-                'Заработано',
-                '${worker.totalIncome.toStringAsFixed(0)} ₽',
-                LucideIcons.wallet,
-                Colors.blue,
+              Expanded(
+                child: _buildStat(
+                  'Заработано',
+                  '${worker.totalIncome.toStringAsFixed(0)} ₽',
+                  LucideIcons.wallet,
+                  Colors.blue,
+                ),
               ),
             ],
           ),
@@ -626,13 +727,17 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
                 color: Colors.blueGrey,
               ),
               const SizedBox(width: 8),
-              Text(
-                worker.moderationStatus == 'PENDING'
-                    ? 'Решение по анкете (ожидает проверки)'
-                    : 'Управление статусом модерации',
-                style: const TextStyle(
-                  fontSize: 15,
-                  fontWeight: FontWeight.bold,
+              Expanded(
+                child: Text(
+                  worker.moderationStatus == 'PENDING'
+                      ? 'Решение по анкете (ожидает проверки)'
+                      : 'Управление статусом модерации',
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.bold,
+                  ),
                 ),
               ),
             ],
@@ -646,14 +751,17 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
                     style: ElevatedButton.styleFrom(
                       backgroundColor: Colors.green,
                       foregroundColor: Colors.white,
-                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 14,
+                        horizontal: 10,
+                      ),
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(12),
                       ),
                     ),
                     onPressed: _isProcessing
                         ? null
-                        : () => _updateModeration('APPROVED'),
+                        : () => _confirmAndApprove(worker),
                     icon: _isProcessing
                         ? const SizedBox.shrink()
                         : const Icon(LucideIcons.check, size: 18),
@@ -666,9 +774,13 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
                               strokeWidth: 2,
                             ),
                           )
-                        : const Text(
-                            'Одобрить анкету',
-                            style: TextStyle(fontWeight: FontWeight.bold),
+                        : const FittedBox(
+                            fit: BoxFit.scaleDown,
+                            child: Text(
+                              'Одобрить анкету',
+                              maxLines: 1,
+                              style: TextStyle(fontWeight: FontWeight.bold),
+                            ),
                           ),
                   ),
                 ),
@@ -679,16 +791,23 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
                     style: OutlinedButton.styleFrom(
                       foregroundColor: Colors.red,
                       side: const BorderSide(color: Colors.red),
-                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      padding: const EdgeInsets.symmetric(
+                        vertical: 14,
+                        horizontal: 10,
+                      ),
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(12),
                       ),
                     ),
                     onPressed: _isProcessing ? null : _showRejectDialog,
                     icon: const Icon(LucideIcons.x, size: 18),
-                    label: const Text(
-                      'Отклонить',
-                      style: TextStyle(fontWeight: FontWeight.bold),
+                    label: const FittedBox(
+                      fit: BoxFit.scaleDown,
+                      child: Text(
+                        'Отклонить',
+                        maxLines: 1,
+                        style: TextStyle(fontWeight: FontWeight.bold),
+                      ),
                     ),
                   ),
                 ),
@@ -703,7 +822,7 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
     String dobText = 'Не указана';
     if (worker.dateOfBirth != null) {
       final dob = worker.dateOfBirth!.toLocal();
-      final age = DateTime.now().difference(dob).inDays ~/ 365;
+      final age = _calculateExactAge(dob);
       dobText = '${DateFormat('dd.MM.yyyy').format(dob)} ($age лет)';
     }
 
@@ -753,7 +872,6 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
 
     return _buildInfoContainer(
       children: [
-        // 1. Legal Type and Details
         _buildInfoRow('Форма занятости', _getLegalTypeText(worker.legalType)),
         const Divider(height: 20),
         _buildInfoRow(
@@ -768,8 +886,6 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
           _buildInfoRow('Наименование', worker.companyName!),
         ],
         const Divider(height: 20),
-
-        // 2. Geography & Bio
         _buildInfoRow('Город', worker.city ?? 'Не указан'),
         const Divider(height: 20),
         _buildInfoRow('Адрес проживания', worker.address ?? 'Не указан'),
@@ -810,16 +926,20 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
         ),
         const Divider(height: 24),
         Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            const Text(
-              'Выбранные категории и специализации:',
-              style: TextStyle(
-                fontSize: 13,
-                color: Colors.grey,
-                fontWeight: FontWeight.w500,
+            const Expanded(
+              child: Text(
+                'Выбранные категории и специализации:',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13,
+                  color: Colors.grey,
+                  fontWeight: FontWeight.w500,
+                ),
               ),
             ),
+            const SizedBox(width: 8),
             Text(
               '${worker.categories.length}',
               style: const TextStyle(
@@ -874,9 +994,11 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
             children: [
               Icon(LucideIcons.car, color: Colors.grey, size: 20),
               SizedBox(width: 10),
-              Text(
-                'Нет личного автомобиля',
-                style: TextStyle(color: Colors.grey, fontSize: 14),
+              Expanded(
+                child: Text(
+                  'Нет личного автомобиля',
+                  style: TextStyle(color: Colors.grey, fontSize: 14),
+                ),
               ),
             ],
           ),
@@ -944,16 +1066,20 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
         ),
         const Divider(height: 24),
         Row(
-          mainAxisAlignment: MainAxisAlignment.spaceBetween,
           children: [
-            const Text(
-              'документов:',
-              style: TextStyle(
-                fontSize: 13.5,
-                fontWeight: FontWeight.w600,
-                color: Color(0xFF0F172A),
+            const Expanded(
+              child: Text(
+                'Фото документов:',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 13.5,
+                  fontWeight: FontWeight.w600,
+                  color: Color(0xFF0F172A),
+                ),
               ),
             ),
+            const SizedBox(width: 8),
             Container(
               padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
               decoration: BoxDecoration(
@@ -977,7 +1103,6 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
         ),
         const SizedBox(height: 12),
 
-        // 2x2 Grid of KYC Document Cards
         GridView.builder(
           shrinkWrap: true,
           physics: const NeverScrollableScrollPhysics(),
@@ -986,11 +1111,9 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
             crossAxisCount: 2,
             crossAxisSpacing: 12,
             mainAxisSpacing: 12,
-            childAspectRatio: 0.88,
+            mainAxisExtent: 196,
           ),
-          itemBuilder: (context, index) {
-            return _buildKycDocCard(docs[index]);
-          },
+          itemBuilder: (context, index) => _buildKycDocCard(docs[index]),
         ),
       ],
     );
@@ -1025,6 +1148,7 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
                       children: [
                         Image.network(
                           doc.url!,
+                          cacheWidth: 360,
                           fit: BoxFit.cover,
                           loadingBuilder: (ctx, child, progress) {
                             if (progress == null) return child;
@@ -1069,29 +1193,35 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
                       ],
                     )
                   : Center(
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          Icon(
-                            LucideIcons.file_x,
-                            size: 28,
-                            color: doc.isRequired
-                                ? Colors.orange.shade400
-                                : Colors.grey.shade400,
-                          ),
-                          const SizedBox(height: 6),
-                          Text(
-                            doc.isRequired
-                                ? 'Не загружено (обяз.)'
-                                : 'Не загружено',
-                            style: TextStyle(
-                              fontSize: 11,
+                      child: Padding(
+                        padding: const EdgeInsets.symmetric(horizontal: 8),
+                        child: Column(
+                          mainAxisAlignment: MainAxisAlignment.center,
+                          children: [
+                            Icon(
+                              LucideIcons.file_x,
+                              size: 28,
                               color: doc.isRequired
-                                  ? Colors.orange.shade700
-                                  : Colors.grey,
+                                  ? Colors.orange.shade400
+                                  : Colors.grey.shade400,
                             ),
-                          ),
-                        ],
+                            const SizedBox(height: 6),
+                            Text(
+                              doc.isRequired
+                                  ? 'Не загружено (обяз.)'
+                                  : 'Не загружено',
+                              textAlign: TextAlign.center,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 11,
+                                color: doc.isRequired
+                                    ? Colors.orange.shade700
+                                    : Colors.grey,
+                              ),
+                            ),
+                          ],
+                        ),
                       ),
                     ),
             ),
@@ -1128,7 +1258,6 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
   }
 
   Widget _buildFinancialCard(WorkerModel worker) {
-    // If the worker has the new banking fields populated
     final hasNewBanking =
         worker.checkingAccount != null && worker.checkingAccount!.isNotEmpty;
 
@@ -1170,7 +1299,6 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
       );
     }
 
-    // Legacy fallback rendering
     final hasTaxId = worker.taxId != null && worker.taxId!.trim().isNotEmpty;
     final hasPayout =
         worker.payoutDetails != null && worker.payoutDetails!.trim().isNotEmpty;
@@ -1339,11 +1467,97 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
       children: [
         Icon(icon, color: color, size: 20),
         const SizedBox(height: 4),
-        Text(
-          value,
-          style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+        FittedBox(
+          fit: BoxFit.scaleDown,
+          child: Text(
+            value,
+            maxLines: 1,
+            style: const TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+          ),
         ),
-        Text(label, style: const TextStyle(color: Colors.grey, fontSize: 12)),
+        Text(
+          label,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+          style: const TextStyle(color: Colors.grey, fontSize: 12),
+        ),
+      ],
+    );
+  }
+}
+
+// ==========================================
+// REJECTION REASON DIALOG (Properly disposes controller)
+// ==========================================
+class _RejectReasonDialog extends StatefulWidget {
+  const _RejectReasonDialog();
+
+  @override
+  State<_RejectReasonDialog> createState() => _RejectReasonDialogState();
+}
+
+class _RejectReasonDialogState extends State<_RejectReasonDialog> {
+  final _controller = TextEditingController();
+  String? _errorText;
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final reason = _controller.text.trim();
+    if (reason.isEmpty) {
+      setState(() => _errorText = 'Укажите причину отказа');
+      return;
+    }
+    Navigator.pop(context, reason);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Причина отказа'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Опишите, какие данные или фото документов необходимо исправить:',
+              style: TextStyle(fontSize: 13, color: Colors.grey),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              controller: _controller,
+              autofocus: true,
+              onChanged: (_) {
+                if (_errorText != null) setState(() => _errorText = null);
+              },
+              decoration: InputDecoration(
+                hintText:
+                    'Например: Размытое фото главной страницы паспорта...',
+                errorText: _errorText,
+                border: OutlineInputBorder(
+                  borderRadius: BorderRadius.circular(12),
+                ),
+              ),
+              maxLines: 3,
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Отмена'),
+        ),
+        ElevatedButton(
+          style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+          onPressed: _submit,
+          child: const Text('Отклонить', style: TextStyle(color: Colors.white)),
+        ),
       ],
     );
   }
@@ -1370,6 +1584,8 @@ class _FullScreenDocumentViewer extends StatelessWidget {
         foregroundColor: Colors.white,
         title: Text(
           title,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
           style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
         ),
         actions: [

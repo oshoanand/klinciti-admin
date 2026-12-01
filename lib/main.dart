@@ -11,6 +11,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:overlay_support/overlay_support.dart';
 
 // Core Imports
+import 'core/network/api_client.dart';
 import 'core/notifications/notification_service.dart';
 import 'core/router/app_router.dart';
 import 'core/theme/app_theme.dart';
@@ -44,9 +45,15 @@ Future<void> main() async {
     return true;
   };
 
-  // 3. Initialize Firebase & register background FCM handler immediately
-  await Firebase.initializeApp(options: DefaultFirebaseOptions.currentPlatform);
-  FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
+  // 3. Initialize Firebase & register background FCM handler safely
+  try {
+    await Firebase.initializeApp(
+      options: DefaultFirebaseOptions.currentPlatform,
+    );
+    FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
+  } catch (e) {
+    log('Firebase init failed: $e', name: 'Main');
+  }
 
   // 4. Initialize Russian locale date formatting (Intl)
   try {
@@ -55,15 +62,27 @@ Future<void> main() async {
     log('DateFormatter init failed: $e', name: 'Main');
   }
 
-  // 5. Create top-level ProviderContainer & pre-load persisted auth state
+  // 5. Create top-level ProviderContainer & bind global 401/403 session handler
   final container = ProviderContainer();
+  container.read(onUnauthorizedProvider.notifier).state = () {
+    unawaited(container.read(authControllerProvider).clearSession());
+  };
+
+  // 6. Initialize local notification channels & socket listeners BEFORE auth connect
+  try {
+    await container.read(notificationServiceProvider).initialize();
+  } catch (e) {
+    log('NotificationService init failed: $e', name: 'Main');
+  }
+
+  // 7. Pre-load persisted admin/support auth state
   try {
     await container.read(authControllerProvider).checkInitialAuth();
   } catch (e) {
     log('Initial auth check failed: $e', name: 'Main');
   }
 
-  // 6. Render UI immediately (never block splash screen on FCM permissions/network)
+  // 8. Render UI
   runApp(
     UncontrolledProviderScope(
       container: container,
@@ -72,31 +91,11 @@ Future<void> main() async {
   );
 }
 
-class KlincitiAdminApp extends ConsumerStatefulWidget {
+class KlincitiAdminApp extends ConsumerWidget {
   const KlincitiAdminApp({super.key});
 
   @override
-  ConsumerState<KlincitiAdminApp> createState() => _KlincitiAdminAppState();
-}
-
-class _KlincitiAdminAppState extends ConsumerState<KlincitiAdminApp> {
-  @override
-  void initState() {
-    super.initState();
-    // Initialize FCM & local notifications once the navigator tree is mounted
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      unawaited(
-        ref.read(notificationServiceProvider).initialize().catchError((
-          Object e,
-        ) {
-          log('NotificationService init failed: $e', name: 'Main');
-        }),
-      );
-    });
-  }
-
-  @override
-  Widget build(BuildContext context) {
+  Widget build(BuildContext context, WidgetRef ref) {
     final router = ref.watch(routerProvider);
 
     return OverlaySupport.global(
@@ -113,7 +112,6 @@ class _KlincitiAdminAppState extends ConsumerState<KlincitiAdminApp> {
         // ==========================================
         theme: AppTheme.lightTheme,
         darkTheme: AppTheme.darkTheme,
-        // Keep light mode until all admin screens use Theme.of(context).colorScheme
         themeMode: ThemeMode.light,
 
         // ==========================================

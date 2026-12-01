@@ -1,12 +1,12 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../providers/auth_provider.dart';
-import '../../../core/router/route_names.dart';
 import '../../../core/network/api_exceptions.dart';
+import '../../../core/router/route_names.dart';
+import '../providers/auth_provider.dart';
 
 class ResetPasswordScreen extends ConsumerStatefulWidget {
   final String identifier;
@@ -26,19 +26,24 @@ class ResetPasswordScreen extends ConsumerStatefulWidget {
 class _ResetPasswordScreenState extends ConsumerState<ResetPasswordScreen> {
   final _formKey = GlobalKey<FormState>();
   final _passwordController = TextEditingController();
+  final _confirmController = TextEditingController();
   bool _isLoading = false;
   bool _obscurePassword = true;
+  bool _obscureConfirm = true;
 
   @override
   void dispose() {
     _passwordController.dispose();
+    _confirmController.dispose();
     super.dispose();
   }
 
-  // Same strict validation rule: min 8 chars, 1 uppercase, 1 digit
   String? _validatePassword(String? value) {
     if (value == null || value.isEmpty) {
       return 'Введите новый пароль';
+    }
+    if (value != value.trim()) {
+      return 'Пароль не должен начинаться или заканчиваться пробелом';
     }
     if (value.length < 8) {
       return 'Пароль должен содержать минимум 8 символов';
@@ -53,45 +58,77 @@ class _ResetPasswordScreenState extends ConsumerState<ResetPasswordScreen> {
   }
 
   Future<void> _submit() async {
+    if (_isLoading) return;
+    FocusScope.of(context).unfocus();
     if (!_formKey.currentState!.validate()) return;
 
     setState(() => _isLoading = true);
 
     try {
-      final authController = ref.read(authControllerProvider);
+      final message = await ref
+          .read(authControllerProvider)
+          .resetPassword(
+            widget.identifier,
+            widget.otp,
+            _passwordController.text,
+          );
 
-      // Call backend reset password method
-      await authController.resetPassword(
-        widget.identifier,
-        widget.otp,
-        _passwordController.text.trim(),
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text(message), backgroundColor: Colors.green),
       );
-
-      if (mounted) {
-        setState(() => _isLoading = false);
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Пароль успешно изменен'),
-            backgroundColor: Colors.green,
-          ),
-        );
-        // Force routing back to Login to clear navigation stack
-        context.go(AppRoutes.login);
-      }
+      context.go(AppRoutes.login);
     } catch (e) {
-      if (mounted) {
-        setState(() => _isLoading = false);
-        final errorMessage = e is ApiException
-            ? e.message
-            : 'Ошибка при сбросе пароля';
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(errorMessage),
-            backgroundColor: Colors.red.shade800,
-          ),
-        );
-      }
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      final errorMessage = e is ApiException
+          ? e.message
+          : 'Ошибка при сбросе пароля';
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(errorMessage),
+          backgroundColor: Colors.red.shade800,
+        ),
+      );
     }
+  }
+
+  InputDecoration _passwordDecoration({
+    required String label,
+    required bool obscure,
+    required VoidCallback onToggle,
+  }) {
+    return InputDecoration(
+      labelText: label,
+      errorMaxLines: 2,
+      prefixIcon: const Icon(LucideIcons.lock, color: Color(0xFF64748B)),
+      suffixIcon: IconButton(
+        icon: Icon(
+          obscure ? LucideIcons.eye : LucideIcons.eye_off,
+          color: const Color(0xFF64748B),
+        ),
+        onPressed: onToggle,
+      ),
+      filled: true,
+      fillColor: Colors.white,
+      border: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(16),
+        borderSide: BorderSide(color: Colors.grey.shade200),
+      ),
+      enabledBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(16),
+        borderSide: BorderSide(color: Colors.grey.shade200),
+      ),
+      focusedBorder: OutlineInputBorder(
+        borderRadius: BorderRadius.circular(16),
+        borderSide: const BorderSide(color: Color(0xFF0F172A), width: 1.5),
+      ),
+      errorStyle: const TextStyle(
+        color: Colors.red,
+        fontWeight: FontWeight.w500,
+      ),
+    );
   }
 
   @override
@@ -114,13 +151,20 @@ class _ResetPasswordScreenState extends ConsumerState<ResetPasswordScreen> {
                 LucideIcons.arrow_left,
                 color: Color(0xFF0F172A),
               ),
-              onPressed: () => context.pop(),
+              onPressed: () {
+                if (context.canPop()) {
+                  context.pop();
+                } else {
+                  context.go(AppRoutes.login);
+                }
+              },
             ),
           ),
         ),
         body: SafeArea(
           child: Center(
             child: SingleChildScrollView(
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
               padding: const EdgeInsets.symmetric(
                 horizontal: 24.0,
                 vertical: 16.0,
@@ -140,7 +184,8 @@ class _ResetPasswordScreenState extends ConsumerState<ResetPasswordScreen> {
                           borderRadius: BorderRadius.circular(24),
                           boxShadow: [
                             BoxShadow(
-                              color: const Color(0xFF0F172A).withOpacity(0.2),
+                              color: const Color(0xFF0F172A)
+                                  .withValues(alpha: 0.2),
                               blurRadius: 16,
                               offset: const Offset(0, 8),
                             ),
@@ -176,54 +221,44 @@ class _ResetPasswordScreenState extends ConsumerState<ResetPasswordScreen> {
                     ),
                     const SizedBox(height: 40),
 
-                    // Password Input Field
                     TextFormField(
                       controller: _passwordController,
                       obscureText: _obscurePassword,
-                      decoration: InputDecoration(
-                        labelText: 'Новый пароль',
-                        prefixIcon: const Icon(
-                          LucideIcons.lock,
-                          color: Color(0xFF64748B),
-                        ),
-                        suffixIcon: IconButton(
-                          icon: Icon(
-                            _obscurePassword
-                                ? LucideIcons.eye
-                                : LucideIcons.eye_off,
-                            color: const Color(0xFF64748B),
-                          ),
-                          onPressed: () => setState(
-                            () => _obscurePassword = !_obscurePassword,
-                          ),
-                        ),
-                        filled: true,
-                        fillColor: Colors.white,
-                        border: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(16),
-                          borderSide: BorderSide(color: Colors.grey.shade200),
-                        ),
-                        enabledBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(16),
-                          borderSide: BorderSide(color: Colors.grey.shade200),
-                        ),
-                        focusedBorder: OutlineInputBorder(
-                          borderRadius: BorderRadius.circular(16),
-                          borderSide: const BorderSide(
-                            color: Color(0xFF0F172A),
-                            width: 1.5,
-                          ),
-                        ),
-                        errorStyle: const TextStyle(
-                          color: Colors.red,
-                          fontWeight: FontWeight.w500,
+                      textInputAction: TextInputAction.next,
+                      decoration: _passwordDecoration(
+                        label: 'Новый пароль',
+                        obscure: _obscurePassword,
+                        onToggle: () => setState(
+                          () => _obscurePassword = !_obscurePassword,
                         ),
                       ),
                       validator: _validatePassword,
                     ),
+                    const SizedBox(height: 16),
+
+                    TextFormField(
+                      controller: _confirmController,
+                      obscureText: _obscureConfirm,
+                      textInputAction: TextInputAction.done,
+                      onFieldSubmitted: (_) => _submit(),
+                      decoration: _passwordDecoration(
+                        label: 'Повторите пароль',
+                        obscure: _obscureConfirm,
+                        onToggle: () =>
+                            setState(() => _obscureConfirm = !_obscureConfirm),
+                      ),
+                      validator: (val) {
+                        if (val == null || val.isEmpty) {
+                          return 'Повторите новый пароль';
+                        }
+                        if (val != _passwordController.text) {
+                          return 'Пароли не совпадают';
+                        }
+                        return null;
+                      },
+                    ),
                     const SizedBox(height: 32),
 
-                    // Submit Button
                     SizedBox(
                       height: 56,
                       child: ElevatedButton(

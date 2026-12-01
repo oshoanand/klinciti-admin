@@ -1,8 +1,11 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../network/api_client.dart';
 import 'route_names.dart';
 
 // --- Layout ---
@@ -10,45 +13,55 @@ import '../../shared/layouts/main_scaffold.dart';
 
 // --- Auth ---
 import '../../features/auth/presentation/auth_screen.dart';
+import '../../features/auth/presentation/forgot_password_screen.dart';
+import '../../features/auth/presentation/otp_screen.dart';
+import '../../features/auth/presentation/reset_password_screen.dart';
 import '../../features/auth/providers/auth_provider.dart';
 
 // --- Home & Jobs ---
 import '../../features/home/presentation/home_screen.dart';
-import '../../features/jobs/presentation/jobs_list_screen.dart';
 import '../../features/jobs/presentation/job_detail_screen.dart';
+import '../../features/jobs/presentation/jobs_list_screen.dart';
 
 // --- Customers & Workers ---
-import '../../features/customers/presentation/customer_list_screen.dart';
 import '../../features/customers/presentation/customer_detail_screen.dart';
+import '../../features/customers/presentation/customer_list_screen.dart';
+import '../../features/workers/presentation/worker_detail_screen.dart';
 import '../../features/workers/presentation/workers_dashboard_screen.dart';
 import '../../features/workers/presentation/workers_list_screen.dart';
-import '../../features/workers/presentation/worker_detail_screen.dart';
 
 // --- Chat & Broadcast ---
-import '../../features/chat/presentation/screens/chat_inbox_screen.dart';
-import '../../features/chat/presentation/screens/chat_detail_screen.dart';
 import '../../features/chat/presentation/screens/admin_broadcast_screen.dart';
+import '../../features/chat/presentation/screens/chat_detail_screen.dart';
+import '../../features/chat/presentation/screens/chat_inbox_screen.dart';
 
 // --- Support, Staff & Profile ---
-import '../../features/support/presentation/support_screen.dart';
 import '../../features/profile/presentation/profile_edit_screen.dart';
-import '../../features/staff/presentation/staff_list_screen.dart';
 import '../../features/staff/presentation/staff_create_screen.dart';
 import '../../features/staff/presentation/staff_detail_screen.dart';
+import '../../features/staff/presentation/staff_list_screen.dart';
+import '../../features/support/presentation/support_screen.dart';
 
 // --- Notifications & Categories ---
-import '../../features/notifications/presentation/notifications_screen.dart';
 import '../../features/categories/presentation/categories_view.dart';
+import '../../features/notifications/presentation/notifications_screen.dart';
 
 // --- Finance & Cash Control ---
-import '../../features/finance/presentation/finance_screen.dart';
 import '../../features/cash_control/presentation/admin_cash_monitor_screen.dart';
 import '../../features/cash_control/presentation/admin_cash_settings_screen.dart';
+import '../../features/finance/presentation/finance_screen.dart';
 
 // ==========================================
 // 1. GLOBAL NAVIGATOR KEY
 // ==========================================
 final GlobalKey<NavigatorState> rootNavigatorKey = GlobalKey<NavigatorState>();
+
+const _publicAuthRoutes = <String>{
+  AppRoutes.login,
+  '/forgot-password',
+  '/otp',
+  '/reset-password',
+};
 
 const _adminOnlyPrefixes = <String>[
   AppRoutes.cashSettings,
@@ -58,6 +71,19 @@ const _adminOnlyPrefixes = <String>[
   AppRoutes.staffDetail,
   '/admin/broadcast',
 ];
+
+bool _matchesRoutePrefix(String location, String prefix) {
+  return location == prefix || location.startsWith('$prefix/');
+}
+
+OtpContext _parseOtpContext(String? raw) {
+  switch (raw?.trim().toLowerCase()) {
+    case 'reset':
+      return OtpContext.reset;
+    default:
+      return OtpContext.auth;
+  }
+}
 
 ChatDetailScreen _buildChatDetailScreen(GoRouterState state) {
   final sessionId = state.pathParameters['sessionId'] ?? '';
@@ -83,18 +109,42 @@ ChatDetailScreen _buildChatDetailScreen(GoRouterState state) {
   );
 }
 
-final routerProvider = Provider<GoRouter>((ref) {
-  // Listen to auth changes without recreating the GoRouter instance
-  final authNotifier = ValueNotifier<bool>(ref.read(isAuthenticatedProvider));
+class _AdminRouterRefreshNotifier extends ChangeNotifier {
+  final List<ProviderSubscription<dynamic>> _subscriptions = [];
 
-  ref.listen<bool>(isAuthenticatedProvider, (_, next) {
-    authNotifier.value = next;
+  _AdminRouterRefreshNotifier(Ref ref) {
+    _subscriptions.addAll([
+      ref.listen<bool>(isAuthenticatedProvider, (_, __) => notifyListeners()),
+      ref.listen<String>(
+        currentAdminRoleProvider,
+        (_, __) => notifyListeners(),
+      ),
+    ]);
+  }
+
+  @override
+  void dispose() {
+    for (final sub in _subscriptions) {
+      sub.close();
+    }
+    _subscriptions.clear();
+    super.dispose();
+  }
+}
+
+final routerProvider = Provider<GoRouter>((ref) {
+  final refreshNotifier = _AdminRouterRefreshNotifier(ref);
+
+  Future.microtask(() {
+    ref.read(onUnauthorizedProvider.notifier).state = () {
+      unawaited(ref.read(authControllerProvider).clearSession());
+    };
   });
 
   final router = GoRouter(
     navigatorKey: rootNavigatorKey,
     initialLocation: AppRoutes.login,
-    refreshListenable: authNotifier,
+    refreshListenable: refreshNotifier,
 
     // ==========================================
     // 2. GLOBAL REDIRECT LOGIC (Auth + RBAC + Deep-Link Preservation)
@@ -104,10 +154,10 @@ final routerProvider = Provider<GoRouter>((ref) {
       final String location = state.matchedLocation;
       final String fullUri = state.uri.toString();
 
-      final bool isAuthScreen = location == AppRoutes.login;
+      final bool isPublicAuthRoute = _publicAuthRoutes.contains(location);
 
       // Not logged in -> redirect to login, preserving intended deep link
-      if (!isAuth && !isAuthScreen) {
+      if (!isAuth && !isPublicAuthRoute) {
         if (location != '/' &&
             location != AppRoutes.home &&
             location != AppRoutes.profileDummy) {
@@ -117,14 +167,14 @@ final routerProvider = Provider<GoRouter>((ref) {
         return AppRoutes.login;
       }
 
-      // Logged in on login screen -> restore preserved deep link or go Home
-      if (isAuth && isAuthScreen) {
+      // Logged in on public auth screen -> restore preserved deep link or go Home
+      if (isAuth && isPublicAuthRoute) {
         final from = state.uri.queryParameters['from'];
         if (from != null &&
             from.startsWith('/') &&
             !from.startsWith('//') &&
-            !from.startsWith(AppRoutes.login) &&
-            !from.startsWith(AppRoutes.profileDummy)) {
+            !_publicAuthRoutes.any((r) => _matchesRoutePrefix(from, r)) &&
+            !_matchesRoutePrefix(from, AppRoutes.profileDummy)) {
           return from;
         }
         return AppRoutes.home;
@@ -137,13 +187,13 @@ final routerProvider = Provider<GoRouter>((ref) {
         return isAuth ? AppRoutes.home : AppRoutes.login;
       }
 
-      // Guard ADMINISTRATOR-only routes from SUPPORT accounts
+      // Guard ADMINISTRATOR/SUPER_ADMIN-only routes from SUPPORT accounts
       if (isAuth) {
-        final role = (ref.read(currentUserProvider)?['role'] ?? '')
-            .toString()
-            .toUpperCase();
+        final role = ref.read(currentAdminRoleProvider);
         if (role == 'SUPPORT' &&
-            _adminOnlyPrefixes.any((prefix) => location.startsWith(prefix))) {
+            _adminOnlyPrefixes.any(
+              (prefix) => _matchesRoutePrefix(location, prefix),
+            )) {
           return AppRoutes.home;
         }
       }
@@ -161,12 +211,37 @@ final routerProvider = Provider<GoRouter>((ref) {
 
     routes: [
       // ==========================================
-      // AUTHENTICATION FLOW
+      // AUTHENTICATION & PASSWORD RECOVERY FLOW
       // ==========================================
       GoRoute(
         path: AppRoutes.login,
         parentNavigatorKey: rootNavigatorKey,
         builder: (context, state) => const LoginScreen(),
+      ),
+      GoRoute(
+        path: '/forgot-password',
+        parentNavigatorKey: rootNavigatorKey,
+        builder: (context, state) => const ForgotPasswordScreen(),
+      ),
+      GoRoute(
+        path: '/otp',
+        parentNavigatorKey: rootNavigatorKey,
+        builder: (context, state) {
+          final identifier = state.uri.queryParameters['identifier'] ?? '';
+          final contextType = _parseOtpContext(
+            state.uri.queryParameters['context'],
+          );
+          return OtpScreen(identifier: identifier, contextType: contextType);
+        },
+      ),
+      GoRoute(
+        path: '/reset-password',
+        parentNavigatorKey: rootNavigatorKey,
+        builder: (context, state) {
+          final identifier = state.uri.queryParameters['identifier'] ?? '';
+          final otp = state.uri.queryParameters['otp'] ?? '';
+          return ResetPasswordScreen(identifier: identifier, otp: otp);
+        },
       ),
 
       // ==========================================
@@ -382,7 +457,7 @@ final routerProvider = Provider<GoRouter>((ref) {
 
   ref.onDispose(() {
     router.dispose();
-    authNotifier.dispose();
+    refreshNotifier.dispose();
   });
 
   return router;

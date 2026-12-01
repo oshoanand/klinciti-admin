@@ -7,6 +7,9 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 
+import '../../../../core/network/api_exceptions.dart';
+import '../../../../core/router/route_names.dart';
+import '../../../auth/providers/auth_provider.dart';
 import '../../data/chat_repository.dart';
 import '../../providers/chat_sessions_provider.dart';
 
@@ -20,6 +23,7 @@ class ChatInboxScreen extends ConsumerStatefulWidget {
 class _ChatInboxScreenState extends ConsumerState<ChatInboxScreen> {
   final _inboxSearchCtrl = TextEditingController();
   String _inboxQuery = '';
+  bool _isInitiatingChat = false;
 
   @override
   void dispose() {
@@ -28,7 +32,7 @@ class _ChatInboxScreenState extends ConsumerState<ChatInboxScreen> {
   }
 
   Future<void> _openNewChatPicker() async {
-    await showModalBottomSheet<void>(
+    final selectedContact = await showModalBottomSheet(
       context: context,
       useRootNavigator: true,
       isScrollControlled: true,
@@ -48,40 +52,68 @@ class _ChatInboxScreenState extends ConsumerState<ChatInboxScreen> {
             maxChildSize: 0.94,
             builder: (ctx, scrollCtrl) => _AdminContactPickerSheet(
               scrollController: scrollCtrl,
-              onContactSelected: (contact) async {
-                Navigator.of(ctx, rootNavigator: true).pop();
-                try {
-                  final session = await ref
-                      .read(chatRepositoryProvider)
-                      .initiateChat(contact['id'].toString());
-                  ref.read(chatSessionsProvider.notifier).refresh();
-                  if (!mounted) return;
-                  context.push(
-                    '/chat/${session.id}/${session.partnerId}',
-                    extra: {
-                      'partnerName': session.partnerName ?? contact['name'],
-                      'partnerAvatar':
-                          session.partnerAvatar ?? contact['avatar'],
-                    },
-                  );
-                } catch (e) {
-                  if (mounted) {
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      SnackBar(content: Text('Не удалось открыть чат: $e')),
-                    );
-                  }
-                }
-              },
+              onContactSelected: (contact) =>
+                  Navigator.of(ctx, rootNavigator: true).pop(contact),
             ),
           ),
         ),
       ),
     );
+
+    if (selectedContact == null || !mounted || _isInitiatingChat) return;
+
+    final partnerId = selectedContact['id']?.toString().trim() ?? '';
+    if (partnerId.isEmpty) return;
+
+    setState(() => _isInitiatingChat = true);
+    try {
+      final session = await ref
+          .read(chatRepositoryProvider)
+          .initiateChat(partnerId);
+      unawaited(ref.read(chatSessionsProvider.notifier).refresh());
+      if (!mounted) return;
+
+      final uri = Uri(
+        path: '${AppRoutes.chatDetail}/${session.id}/${session.partnerId}',
+        queryParameters: {
+          if ((session.partnerName ?? selectedContact['name']?.toString()) !=
+              null)
+            'partnerName': (session.partnerName ?? selectedContact['name'])
+                .toString(),
+          if ((session.partnerAvatar ??
+                  selectedContact['avatar']?.toString()) !=
+              null)
+            'partnerAvatar':
+                (session.partnerAvatar ?? selectedContact['avatar']).toString(),
+        },
+      );
+      context.push(
+        uri.toString(),
+        extra: {
+          'partnerName': session.partnerName ?? selectedContact['name'],
+          'partnerAvatar': session.partnerAvatar ?? selectedContact['avatar'],
+        },
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Не удалось открыть чат: ${ApiException.fromDioException(e).message}',
+            ),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _isInitiatingChat = false);
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final sessionsState = ref.watch(chatSessionsProvider);
+    final canBroadcast = ref.watch(isSuperAdminProvider);
     final bottomInset = MediaQuery.paddingOf(context).bottom;
 
     return AnnotatedRegion<SystemUiOverlayStyle>(
@@ -114,10 +146,24 @@ class _ChatInboxScreenState extends ConsumerState<ChatInboxScreen> {
             ),
           ),
           actions: [
+            if (canBroadcast)
+              IconButton(
+                tooltip: 'Публичная FCM-рассылка (акции, поздравления)',
+                icon: const Icon(
+                  LucideIcons.megaphone,
+                  color: Color(0xFFE0780F),
+                ),
+                onPressed: () => context.push('/admin/broadcast'),
+              ),
             IconButton(
-              tooltip: 'Публичная FCM-рассылка (акции, поздравления)',
-              icon: const Icon(LucideIcons.megaphone, color: Color(0xFFE0780F)),
-              onPressed: () => context.push('/admin/broadcast'),
+              tooltip: 'Обновить',
+              icon: const Icon(
+                LucideIcons.refresh_cw,
+                size: 18,
+                color: Color(0xFF0F172A),
+              ),
+              onPressed: () =>
+                  ref.read(chatSessionsProvider.notifier).refresh(),
             ),
             const SizedBox(width: 4),
           ],
@@ -125,10 +171,19 @@ class _ChatInboxScreenState extends ConsumerState<ChatInboxScreen> {
         floatingActionButton: Padding(
           padding: EdgeInsets.only(bottom: bottomInset + 76),
           child: FloatingActionButton.extended(
-            onPressed: _openNewChatPicker,
+            onPressed: _isInitiatingChat ? null : _openNewChatPicker,
             backgroundColor: const Color(0xFF0F172A),
             foregroundColor: Colors.white,
-            icon: const Icon(LucideIcons.message_square_plus, size: 20),
+            icon: _isInitiatingChat
+                ? const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(
+                      color: Colors.white,
+                      strokeWidth: 2,
+                    ),
+                  )
+                : const Icon(LucideIcons.message_square_plus, size: 20),
             label: const Text('Написать'),
           ),
         ),
@@ -182,10 +237,25 @@ class _ChatInboxScreenState extends ConsumerState<ChatInboxScreen> {
                       const SizedBox(height: 100),
                       Padding(
                         padding: const EdgeInsets.symmetric(horizontal: 24),
-                        child: Text(
-                          'Ошибка загрузки чатов: $err',
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(color: Color(0xFF64748B)),
+                        child: Column(
+                          children: [
+                            Text(
+                              ApiException.fromDioException(err).message,
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(color: Color(0xFF64748B)),
+                            ),
+                            const SizedBox(height: 12),
+                            OutlinedButton.icon(
+                              onPressed: () => ref
+                                  .read(chatSessionsProvider.notifier)
+                                  .refresh(showLoading: true),
+                              icon: const Icon(
+                                LucideIcons.refresh_cw,
+                                size: 16,
+                              ),
+                              label: const Text('Повторить'),
+                            ),
+                          ],
                         ),
                       ),
                     ],
@@ -239,10 +309,13 @@ class _ChatInboxScreenState extends ConsumerState<ChatInboxScreen> {
                         final fallbackId = session.partnerId.length >= 6
                             ? session.partnerId.substring(0, 6)
                             : session.partnerId;
+                        final hasAvatar =
+                            session.partnerAvatar != null &&
+                            session.partnerAvatar!.trim().isNotEmpty;
 
                         return InkWell(
                           onTap: () => context.push(
-                            '/chat/${session.id}/${session.partnerId}',
+                            '${AppRoutes.chatDetail}/${session.id}/${session.partnerId}',
                             extra: {
                               'partnerName': session.partnerName,
                               'partnerAvatar': session.partnerAvatar,
@@ -261,14 +334,18 @@ class _ChatInboxScreenState extends ConsumerState<ChatInboxScreen> {
                                       radius: 26,
                                       backgroundColor: const Color(0xFF0F172A)
                                           .withValues(alpha: 0.06),
-                                      backgroundImage:
-                                          session.partnerAvatar != null &&
-                                              session.partnerAvatar!.isNotEmpty
-                                          ? NetworkImage(session.partnerAvatar!)
+                                      backgroundImage: hasAvatar
+                                          ? ResizeImage(
+                                              NetworkImage(
+                                                session.partnerAvatar!,
+                                              ),
+                                              width: 120,
+                                            )
                                           : null,
-                                      child:
-                                          session.partnerAvatar == null ||
-                                              session.partnerAvatar!.isEmpty
+                                      onBackgroundImageError: hasAvatar
+                                          ? (_, __) {}
+                                          : null,
+                                      child: !hasAvatar
                                           ? const Icon(
                                               LucideIcons.user,
                                               color: Color(0xFF64748B),
@@ -437,7 +514,7 @@ class _ChatInboxScreenState extends ConsumerState<ChatInboxScreen> {
 
 class _AdminContactPickerSheet extends ConsumerStatefulWidget {
   final ScrollController scrollController;
-  final Future<void> Function(Map<String, dynamic> contact) onContactSelected;
+  final void Function(Map<String, dynamic> contact) onContactSelected;
 
   const _AdminContactPickerSheet({
     required this.scrollController,
@@ -463,7 +540,8 @@ class _AdminContactPickerSheetState
   String _role = 'ALL';
   bool _loading = true;
   String? _error;
-  List<dynamic> _contacts = [];
+  int _loadSeq = 0;
+  List _contacts = [];
 
   @override
   void initState() {
@@ -479,6 +557,7 @@ class _AdminContactPickerSheetState
   }
 
   Future<void> _load() async {
+    final seq = ++_loadSeq;
     setState(() {
       _loading = true;
       _error = null;
@@ -487,15 +566,15 @@ class _AdminContactPickerSheetState
       final list = await ref
           .read(chatRepositoryProvider)
           .searchAdminContacts(search: _searchCtrl.text, role: _role);
-      if (mounted) {
+      if (mounted && seq == _loadSeq) {
         setState(() => _contacts = list);
       }
     } catch (e) {
-      if (mounted) {
-        setState(() => _error = 'Не удалось загрузить контакты: $e');
+      if (mounted && seq == _loadSeq) {
+        setState(() => _error = ApiException.fromDioException(e).message);
       }
     } finally {
-      if (mounted) {
+      if (mounted && seq == _loadSeq) {
         setState(() => _loading = false);
       }
     }
@@ -563,10 +642,20 @@ class _AdminContactPickerSheetState
                 ? const Center(child: CircularProgressIndicator())
                 : _error != null
                 ? Center(
-                    child: Text(
-                      _error!,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(color: Color(0xFFDC2626)),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          _error!,
+                          textAlign: TextAlign.center,
+                          style: const TextStyle(color: Color(0xFFDC2626)),
+                        ),
+                        const SizedBox(height: 10),
+                        OutlinedButton(
+                          onPressed: _load,
+                          child: const Text('Повторить'),
+                        ),
+                      ],
                     ),
                   )
                 : _contacts.isEmpty
@@ -581,22 +670,37 @@ class _AdminContactPickerSheetState
                     itemCount: _contacts.length,
                     itemBuilder: (_, i) {
                       final c = _contacts[i];
-                      final avatar = c['avatar']?.toString();
+                      final avatar = c['avatar']?.toString().trim() ?? '';
+                      final hasAvatar = avatar.isNotEmpty;
+                      final rawRoles = c['roles'];
+                      final roleLabel =
+                          rawRoles is Iterable && rawRoles.isNotEmpty
+                          ? rawRoles
+                                .map((e) => e.toString().trim())
+                                .where((s) => s.isNotEmpty)
+                                .join(', ')
+                          : (c['role'] ?? '').toString();
+
                       return ListTile(
                         leading: CircleAvatar(
-                          backgroundImage: avatar != null && avatar.isNotEmpty
-                              ? NetworkImage(avatar)
+                          backgroundImage: hasAvatar
+                              ? ResizeImage(NetworkImage(avatar), width: 100)
                               : null,
-                          child: avatar == null || avatar.isEmpty
+                          onBackgroundImageError: hasAvatar ? (_, __) {} : null,
+                          child: !hasAvatar
                               ? const Icon(LucideIcons.user, size: 18)
                               : null,
                         ),
                         title: Text(
                           (c['name'] ?? 'Без имени').toString(),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: const TextStyle(fontWeight: FontWeight.w600),
                         ),
                         subtitle: Text(
-                          '${c['role']} • ${c['mobile'] ?? c['email'] ?? ''}',
+                          '$roleLabel • ${c['mobile'] ?? c['email'] ?? ''}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: const TextStyle(fontSize: 12),
                         ),
                         trailing: c['isOnline'] == true
