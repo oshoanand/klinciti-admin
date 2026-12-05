@@ -1,0 +1,11 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <!-- Admin Shield with K cutout (pure white #FFFFFF on transparent) -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M12,2 L4,5.5 V11.5 C4,16.7 7.4,21.4 12,22.8 C16.6,21.4 20,16.7 20,11.5 V5.5 L12,2 Z M8.8,7.6 H10.8 V11.4 L14.1,7.6 H16.5 L12.8,11.8 L16.8,16.6 H14.3 L11.4,13.0 L10.8,13.7 V16.6 H8.8 V7.6 Z" />
+</vector>

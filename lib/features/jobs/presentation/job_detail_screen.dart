@@ -2253,59 +2253,478 @@ class _AuditLogsBottomSheet extends ConsumerWidget {
     required this.statusTranslator,
   });
 
-  Color _getEventColor(String eventType, String? newStatus) {
-    if (newStatus == 'COMPLETED' ||
-        eventType == 'JOB_COMPLETED_BY_WORKER' ||
-        eventType == 'JOB_PAID_BY_CUSTOMER' ||
-        eventType == 'CASH_CONFIRMED') {
-      return Colors.green;
+  Color _colorFromTone(String? tone, String eventType, String? newStatus) {
+    switch (tone?.trim().toLowerCase()) {
+      case 'success':
+        return const Color(0xFF16A34A);
+      case 'danger':
+        return const Color(0xFFDC2626);
+      case 'warning':
+        return const Color(0xFFEA580C);
+      case 'info':
+        return const Color(0xFF2563EB);
+      case 'accent':
+        return const Color(0xFF7C3AED);
+      case 'neutral':
+        return Colors.grey.shade500;
+      default:
+        return _getEventColor(eventType, newStatus);
     }
-    if (newStatus == 'CANCELLED' || newStatus == 'REFUSED') {
-      return Colors.red;
-    }
-    if (eventType == 'WORKER_UNASSIGNED_BY_ADMIN' ||
-        eventType == 'WORKER_REVOKED_BY_ADMIN' ||
-        eventType == 'ADMIN_CASH_DISPUTE') {
-      return Colors.orange;
-    }
-    if (eventType == 'JOB_BROADCAST_SENT_BY_ADMIN') {
-      return Colors.indigo;
-    }
-    if (newStatus == 'ACCEPTED' || eventType == 'WORKER_ASSIGNED_BY_ADMIN') {
-      return Colors.blue;
-    }
-    if (newStatus == 'ONGOING') {
-      return Colors.purple;
-    }
-    return Colors.grey.shade400;
   }
 
-  String _formatEventName(String eventType) {
+  Color _detailColorFromTone(String tone) {
+    switch (tone.trim().toLowerCase()) {
+      case 'success':
+        return const Color(0xFF16A34A);
+      case 'danger':
+        return const Color(0xFFDC2626);
+      case 'warning':
+        return const Color(0xFFB45309);
+      case 'info':
+        return Colors.indigo;
+      case 'accent':
+        return const Color(0xFF7C3AED);
+      default:
+        return const Color(0xFF0F172A);
+    }
+  }
+
+  Color _getEventColor(String rawEventType, String? newStatus) {
+    final eventType = rawEventType.trim().toUpperCase();
+    final status = newStatus?.trim().toUpperCase();
+
+    if (status == 'COMPLETED' ||
+        eventType == 'JOB_COMPLETED_BY_WORKER' ||
+        eventType == 'JOB_PAID_BY_CUSTOMER' ||
+        eventType == 'PAYMENT_CONFIRMED' ||
+        eventType == 'PAYMENT_CAPTURED' ||
+        eventType == 'PAYMENT_SUCCEEDED' ||
+        eventType == 'CASH_CONFIRMED' ||
+        eventType == 'CASH_PAYMENT_CONFIRMED' ||
+        eventType == 'CUSTOMER_CONFIRMED_CASH_PAYMENT' ||
+        eventType == 'WORKER_PAYOUT_COMPLETED' ||
+        eventType == 'PAYOUT_COMPLETED' ||
+        eventType == 'B2B_INVOICE_PAID' ||
+        eventType == 'JOB_DISPUTE_RESOLVED_BY_ADMIN' ||
+        eventType == 'ADMIN_RESOLVED_CASH_DISPUTE' ||
+        eventType == 'CASH_DISPUTE_RESOLVED_BY_ADMIN') {
+      return const Color(0xFF16A34A);
+    }
+
+    if (status == 'CANCELLED' ||
+        status == 'REFUSED' ||
+        eventType == 'JOB_REJECTED_BY_WORKER' ||
+        eventType == 'JOB_REFUSED_BY_WORKER' ||
+        eventType == 'JOB_DECLINED_BY_WORKER' ||
+        eventType == 'JOB_CANCELLED_BY_CUSTOMER' ||
+        eventType == 'JOB_CANCELED_BY_CUSTOMER' ||
+        eventType == 'JOB_CANCELLED_BY_ADMIN' ||
+        eventType == 'JOB_CANCELED_BY_ADMIN' ||
+        eventType == 'ADMIN_PAYMENT_REFUNDED' ||
+        eventType == 'PAYMENT_REFUNDED' ||
+        eventType == 'PAYMENT_FAILED' ||
+        eventType == 'PAYMENT_CANCELED' ||
+        eventType == 'PAYMENT_CANCELLED' ||
+        eventType == 'WORKER_PAYOUT_FAILED' ||
+        eventType == 'JOB_DELETED_BY_ADMIN') {
+      return const Color(0xFFDC2626);
+    }
+
+    if (status == 'DISPUTED' ||
+        eventType.contains('DISPUTE') ||
+        eventType == 'CUSTOMER_CASH_CONFIRM_REQUIRED' ||
+        eventType == 'WORKER_UNASSIGNED_BY_ADMIN' ||
+        eventType == 'WORKER_REVOKED_BY_ADMIN' ||
+        eventType == 'JOB_PAYMENT_REVERTED_BY_ADMIN' ||
+        eventType == 'CASH_COMMISSION_REVERSED' ||
+        eventType == 'REVIEW_APPEALED') {
+      return const Color(0xFFEA580C);
+    }
+
+    if (eventType == 'JOB_BROADCAST_SENT_BY_ADMIN' ||
+        eventType == 'JOB_SLA_BROADCAST_SENT' ||
+        eventType == 'B2B_INVOICE_CREATED' ||
+        eventType.startsWith('REVIEW_')) {
+      return Colors.indigo;
+    }
+
+    if (status == 'ACCEPTED' ||
+        eventType == 'WORKER_ASSIGNED_BY_ADMIN' ||
+        eventType == 'JOB_ASSIGNED_BY_ADMIN' ||
+        eventType == 'JOB_ACCEPTED_BY_WORKER' ||
+        eventType == 'CUSTOMER_SELECTED_CASH_PAYMENT' ||
+        eventType == 'JOB_CASH_PAYMENT_SELECTED' ||
+        eventType == 'WORKER_CONFIRMED_CASH_RECEIVED' ||
+        eventType == 'WORKER_CONFIRMED_CASH_PAYMENT' ||
+        eventType == 'WORKER_CASH_CONFIRMED' ||
+        eventType == 'PAYMENT_INITIATED' ||
+        eventType == 'JOB_PAYMENT_INITIATED' ||
+        eventType == 'SAFE_DEAL_INITIATED' ||
+        eventType == 'WORKER_PAYOUT_INITIATED') {
+      return const Color(0xFF2563EB);
+    }
+
+    if (status == 'ONGOING' ||
+        eventType == 'JOB_STARTED_BY_WORKER' ||
+        eventType == 'JOB_PRICE_NEGOTIATED_BY_ADMIN' ||
+        eventType == 'JOB_BUDGET_UPDATED_BY_WORKER' ||
+        eventType == 'JOB_BUDGET_UPDATED_BY_ADMIN' ||
+        eventType == 'JOB_UPDATED_BY_CUSTOMER' ||
+        eventType == 'JOB_EDITED_BY_CUSTOMER' ||
+        eventType == 'JOB_UPDATED_BY_ADMIN') {
+      return const Color(0xFF7C3AED);
+    }
+
+    return Colors.grey.shade500;
+  }
+
+  String _formatEventName(String rawEventType) {
+    final eventType = rawEventType.trim().toUpperCase();
     switch (eventType) {
+      // Job Lifecycle
+      case 'JOB_CREATED':
+      case 'JOB_CREATED_BY_CUSTOMER':
+        return 'Заказ создан клиентом';
+      case 'JOB_CREATED_BY_ADMIN':
+        return 'Заказ создан администратором';
+      case 'JOB_UPDATED_BY_CUSTOMER':
+      case 'JOB_EDITED_BY_CUSTOMER':
+        return 'Заказ отредактирован клиентом';
+      case 'JOB_UPDATED_BY_ADMIN':
+        return 'Заказ отредактирован администратором';
       case 'JOB_STATUS_CHANGED_BY_ADMIN':
         return 'Статус изменен администратором';
-      case 'JOB_CREATED_BY_CUSTOMER':
-        return 'Заказ создан';
+      case 'JOB_PRICE_NEGOTIATED_BY_ADMIN':
+      case 'JOB_BUDGET_UPDATED_BY_ADMIN':
+        return 'Стоимость изменена администратором';
+      case 'JOB_BUDGET_UPDATED_BY_WORKER':
+        return 'Стоимость согласована мастером';
+      case 'JOB_BROADCAST_SENT_BY_ADMIN':
+        return 'Отправлена Push-рассылка мастерам';
+      case 'JOB_SLA_BROADCAST_SENT':
+        return 'Автоматическая рассылка заказа мастерам';
+
+      // Worker Assignment & Execution
       case 'WORKER_ASSIGNED_BY_ADMIN':
-        return 'Назначен исполнитель';
+      case 'JOB_ASSIGNED_BY_ADMIN':
+        return 'Назначен исполнитель администратором';
       case 'WORKER_UNASSIGNED_BY_ADMIN':
       case 'WORKER_REVOKED_BY_ADMIN':
         return 'Исполнитель снят администратором';
-      case 'JOB_BROADCAST_SENT_BY_ADMIN':
-        return 'Отправлена Push-рассылка мастерам';
-      case 'JOB_PRICE_NEGOTIATED_BY_ADMIN':
-        return 'Стоимость изменена администратором';
+      case 'JOB_ACCEPTED_BY_WORKER':
+        return 'Заказ принят мастером в работу';
+      case 'JOB_STARTED_BY_WORKER':
+        return 'Мастер приступил к выполнению заказа';
+      case 'JOB_REJECTED_BY_WORKER':
+      case 'JOB_REFUSED_BY_WORKER':
+      case 'JOB_DECLINED_BY_WORKER':
+        return 'Мастер отказался от заказа';
       case 'JOB_COMPLETED_BY_WORKER':
-        return 'Выполнено мастером (загружен фотоотчет)';
+        return 'Работа завершена мастером (загружен фотоотчет)';
+
+      // Cancellation & Deletion
+      case 'JOB_CANCELLED_BY_CUSTOMER':
+      case 'JOB_CANCELED_BY_CUSTOMER':
+        return 'Заказ отменен клиентом';
+      case 'JOB_CANCELLED_BY_ADMIN':
+      case 'JOB_CANCELED_BY_ADMIN':
+        return 'Заказ отменен администратором';
+      case 'JOB_CANCELLED':
+      case 'JOB_CANCELED':
+        return 'Заказ отменен';
+      case 'JOB_DELETED_BY_ADMIN':
+        return 'Заказ удален администратором';
+
+      // Disputes
+      case 'JOB_DISPUTED_BY_CUSTOMER':
+        return 'Клиент открыл спор по заказу';
+      case 'JOB_DISPUTED_BY_WORKER':
+        return 'Мастер открыл спор по заказу';
+      case 'JOB_DISPUTED_BY_ADMIN':
+        return 'Заказ переведен в спор администратором';
+      case 'JOB_DISPUTE_RESOLVED_BY_ADMIN':
+      case 'ADMIN_DISPUTE_RESOLVED':
+        return 'Спор по заказу урегулирован администратором';
+      case 'CUSTOMER_OPENED_CASH_DISPUTE':
+      case 'ADMIN_CASH_DISPUTE':
+        return 'Клиент открыл спор по оплате наличными';
+      case 'ADMIN_RESOLVED_CASH_DISPUTE':
+      case 'CASH_DISPUTE_RESOLVED_BY_ADMIN':
+      case 'CASH_DISPUTE_RESOLVED':
+        return 'Спор по наличной оплате решен администратором';
+
+      // Card, B2B & Refund Payments
+      case 'PAYMENT_INITIATED':
+      case 'JOB_PAYMENT_INITIATED':
+      case 'SAFE_DEAL_INITIATED':
+        return 'Инициирована онлайн-оплата картой';
       case 'JOB_PAID_BY_CUSTOMER':
-        return 'Оплата подтверждена (PAID)';
-      case 'CASH_CONFIRMED':
-        return 'Оплата наличными подтверждена';
+      case 'PAYMENT_CONFIRMED':
+      case 'PAYMENT_CAPTURED':
+      case 'PAYMENT_SUCCEEDED':
+        return 'Онлайн-оплата успешно подтверждена';
+      case 'PAYMENT_AUTHORIZED':
+        return 'Средства заморожены на карте клиента';
+      case 'PAYMENT_FAILED':
+        return 'Ошибка при оплате картой';
+      case 'PAYMENT_CANCELED':
+      case 'PAYMENT_CANCELLED':
+        return 'Платеж отменен';
       case 'JOB_PAYMENT_REVERTED_BY_ADMIN':
-        return 'Статус оплаты возвращен в ожидание';
+        return 'Статус оплаты возвращен в ожидание администратором';
+      case 'ADMIN_PAYMENT_REFUNDED':
+        return 'Администратор оформил возврат средств клиенту';
+      case 'PAYMENT_REFUNDED':
+      case 'REFUND_COMPLETED':
+        return 'Возврат средств клиенту выполнен';
+      case 'REFUND_INITIATED':
+        return 'Инициирован возврат средств клиенту';
+      case 'B2B_INVOICE_CREATED':
+        return 'Выставлен счет на оплату (B2B)';
+      case 'B2B_INVOICE_PAID':
+        return 'Счет на оплату (B2B) оплачен';
+
+      // Cash Payments & Commission
+      case 'CUSTOMER_SELECTED_CASH_PAYMENT':
+      case 'JOB_CASH_PAYMENT_SELECTED':
+        return 'Клиент выбрал оплату наличными';
+      case 'WORKER_CONFIRMED_CASH_RECEIVED':
+      case 'WORKER_CONFIRMED_CASH_PAYMENT':
+      case 'WORKER_CASH_CONFIRMED':
+        return 'Мастер подтвердил получение наличных';
+      case 'CUSTOMER_CASH_CONFIRM_REQUIRED':
+        return 'Запрошено подтверждение оплаты наличными у клиента';
+      case 'CUSTOMER_CONFIRMED_CASH_PAYMENT':
+      case 'CASH_CONFIRMED':
+      case 'CASH_PAYMENT_CONFIRMED':
+        return 'Клиент подтвердил передачу наличных';
+      case 'CASH_COMMISSION_DEBITED':
+        return 'Списана комиссия платформы за наличный заказ';
+      case 'CASH_COMMISSION_REVERSED':
+        return 'Комиссия за наличный заказ возвращена мастеру';
+
+      // Worker Payouts
+      case 'WORKER_PAYOUT_INITIATED':
+        return 'Инициирована выплата мастеру';
+      case 'WORKER_PAYOUT_COMPLETED':
+      case 'PAYOUT_COMPLETED':
+        return 'Выплата мастеру выполнена';
+      case 'PAYOUT_RELEASED_BY_ADMIN':
+        return 'Выплата мастеру разблокирована администратором';
+      case 'WORKER_PAYOUT_FAILED':
+        return 'Ошибка выплаты мастеру';
+
+      // Reviews & Moderation
+      case 'REVIEW_SUBMITTED':
+      case 'REVIEW_CREATED':
+        return 'Оставлен отзыв по заказу';
+      case 'REVIEW_EDITED':
+        return 'Отзыв отредактирован автором';
+      case 'REVIEW_SOFT_DELETED':
+      case 'REVIEW_DELETED':
+        return 'Отзыв удален';
+      case 'REVIEW_REPLIED_BY_WORKER':
+        return 'Мастер ответил на отзыв';
+      case 'REVIEW_REPLIED_BY_ADMIN':
+        return 'Опубликован официальный ответ Klinciti';
+      case 'REVIEW_APPEALED':
+        return 'Подана жалоба на отзыв';
+      case 'REVIEW_APPEAL_RESOLVED':
+        return 'Жалоба на отзыв рассмотрена администратором';
+      case 'REVIEW_MODERATED_BY_ADMIN':
+        return 'Отзыв обновлен модератором';
+
       default:
-        return eventType;
+        return 'Системное событие ($eventType)';
     }
+  }
+
+  String _translatePaymentStatus(String raw) {
+    switch (raw.trim().toUpperCase()) {
+      case 'PENDING':
+        return 'Ожидает оплаты';
+      case 'AUTHORIZED':
+        return 'Заморожено (холд)';
+      case 'PAID':
+      case 'CAPTURED':
+      case 'CONFIRMED':
+      case 'SUCCEEDED':
+        return 'Оплачен картой';
+      case 'CASH_DUE':
+        return 'Ожидает наличные';
+      case 'CASH_CONFIRMED':
+        return 'Оплачен наличными';
+      case 'DISPUTED':
+        return 'Спор по оплате';
+      case 'REFUNDED':
+        return 'Возвращен';
+      case 'PARTIALLY_REFUNDED':
+        return 'Частичный возврат';
+      case 'FAILED':
+        return 'Ошибка оплаты';
+      case 'CANCELED':
+      case 'CANCELLED':
+        return 'Отменен';
+      default:
+        return raw;
+    }
+  }
+
+  String _translatePaymentMethod(String raw) {
+    switch (raw.trim().toUpperCase()) {
+      case 'CASH':
+        return 'Наличные';
+      case 'CARD':
+        return 'Банковская карта';
+      case 'B2B_INVOICE':
+        return 'Счет для юрлица (B2B)';
+      default:
+        return raw;
+    }
+  }
+
+  String _translateResolution(String raw) {
+    switch (raw.trim().toUpperCase()) {
+      case 'CONFIRM_PAID':
+        return 'Оплата наличными подтверждена';
+      case 'REVERSE_COMMISSION':
+        return 'Комиссия возвращена мастеру';
+      case 'UPHOLD_HIDE':
+        return 'Жалоба удовлетворена — отзыв скрыт';
+      case 'UPHOLD_EXCLUDE_RATING':
+        return 'Жалоба удовлетворена — исключен из рейтинга';
+      case 'DISMISS_KEEP':
+        return 'Жалоба отклонена — отзыв оставлен';
+      default:
+        return raw;
+    }
+  }
+
+  String? _formatAmount(Map<String, dynamic> payload) {
+    final rawRub =
+        payload['newBudget'] ??
+        payload['agreedBudget'] ??
+        payload['refundAmount'] ??
+        payload['amountRub'] ??
+        payload['amount'];
+    if (rawRub != null && rawRub.toString().trim().isNotEmpty) {
+      final numVal = double.tryParse(rawRub.toString().trim());
+      if (numVal != null) {
+        return numVal == numVal.roundToDouble()
+            ? '${numVal.toStringAsFixed(0)} ₽'
+            : '${numVal.toStringAsFixed(2)} ₽';
+      }
+      return '${rawRub.toString().trim()} ₽';
+    }
+
+    final rawKopeks = payload['amountKopeks'] ?? payload['refundAmountKopeks'];
+    if (rawKopeks != null) {
+      final kopeks = int.tryParse(rawKopeks.toString().trim());
+      if (kopeks != null && kopeks > 0) {
+        final rub = kopeks / 100;
+        return kopeks % 100 == 0
+            ? '${rub.toStringAsFixed(0)} ₽'
+            : '${rub.toStringAsFixed(2)} ₽';
+      }
+    }
+    return null;
+  }
+
+  String? _nonEmptyString(dynamic value) {
+    final s = value?.toString().trim();
+    return (s == null || s.isEmpty) ? null : s;
+  }
+
+  List<Widget> _buildFallbackDetailLines({
+    required String normalizedType,
+    required Map<String, dynamic> payload,
+    required bool isCreationEvent,
+    required String? assignedName,
+  }) {
+    final oldStatus = _nonEmptyString(payload['oldStatus']);
+    final newStatus = _nonEmptyString(payload['newStatus']);
+    final paymentStatus = _nonEmptyString(
+      payload['newPaymentStatus'] ?? payload['paymentStatus'],
+    );
+    final paymentMethod = _nonEmptyString(payload['paymentMethod']);
+    final resolution = _nonEmptyString(payload['resolution']);
+    final amountLabel = _formatAmount(payload);
+    final sentCount = _nonEmptyString(payload['sentCount']);
+    final photosCount = _nonEmptyString(payload['completionPhotosCount']);
+    final reason = _nonEmptyString(
+      payload['reason'] ??
+          payload['disputeReason'] ??
+          payload['cashDisputeReason'],
+    );
+    final note = _nonEmptyString(
+      payload['note'] ?? payload['commentary'] ?? payload['comment'],
+    );
+
+    final isRefundEvent = normalizedType.contains('REFUND');
+    final amountPrefix = isRefundEvent
+        ? 'Сумма возврата'
+        : (normalizedType == 'JOB_PRICE_NEGOTIATED_BY_ADMIN' ||
+                  normalizedType == 'JOB_BUDGET_UPDATED_BY_ADMIN' ||
+                  normalizedType == 'JOB_BUDGET_UPDATED_BY_WORKER'
+              ? 'Согласованная цена'
+              : 'Сумма');
+
+    return <Widget>[
+      if (isCreationEvent && job.customerName != null)
+        _detailText('Заказчик: ${job.customerName}', color: Colors.blueGrey),
+      if (oldStatus != null && newStatus != null)
+        _detailText(
+          'Статус: ${statusTranslator(oldStatus)} → ${statusTranslator(newStatus)}',
+          fontWeight: FontWeight.w500,
+        )
+      else if (newStatus != null)
+        _detailText(
+          'Новый статус: ${statusTranslator(newStatus)}',
+          fontWeight: FontWeight.w500,
+        ),
+      if (paymentStatus != null)
+        _detailText(
+          'Статус оплаты: ${_translatePaymentStatus(paymentStatus)}',
+          fontWeight: FontWeight.w500,
+        ),
+      if (paymentMethod != null)
+        _detailText(
+          'Способ оплаты: ${_translatePaymentMethod(paymentMethod)}',
+          color: Colors.blueGrey,
+        ),
+      if (amountLabel != null)
+        _detailText(
+          '$amountPrefix: $amountLabel',
+          fontWeight: FontWeight.w600,
+          color: isRefundEvent
+              ? const Color(0xFFDC2626)
+              : const Color(0xFF0F172A),
+        ),
+      if (resolution != null)
+        _detailText(
+          'Решение: ${_translateResolution(resolution)}',
+          fontWeight: FontWeight.w600,
+          color: const Color(0xFF0F172A),
+        ),
+      if (reason != null)
+        _detailText('Причина: $reason', color: const Color(0xFFB45309)),
+      if (note != null && note != reason)
+        _detailText('Комментарий: $note', color: const Color(0xFF334155)),
+      if (sentCount != null)
+        _detailText(
+          'Охвачено мастеров: $sentCount чел.',
+          color: Colors.indigo,
+          fontWeight: FontWeight.w600,
+        ),
+      if (photosCount != null)
+        _detailText(
+          'Прикреплено фото ПОСЛЕ: $photosCount шт.',
+          color: const Color(0xFF16A34A),
+          fontWeight: FontWeight.w600,
+        ),
+      if (assignedName != null)
+        _detailText('Исполнитель: $assignedName', color: Colors.blueGrey),
+    ];
   }
 
   @override
@@ -2313,15 +2732,15 @@ class _AuditLogsBottomSheet extends ConsumerWidget {
     final logsAsync = ref.watch(jobAuditLogsProvider(job.id));
 
     return DraggableScrollableSheet(
-      initialChildSize: 0.6,
+      initialChildSize: 0.65,
       minChildSize: 0.4,
-      maxChildSize: 0.9,
+      maxChildSize: 0.92,
       expand: false,
       builder: (context, scrollController) {
         return Column(
           children: [
             Padding(
-              padding: const EdgeInsets.all(16.0),
+              padding: const EdgeInsets.fromLTRB(16, 14, 8, 8),
               child: Row(
                 mainAxisAlignment: MainAxisAlignment.spaceBetween,
                 children: [
@@ -2336,13 +2755,17 @@ class _AuditLogsBottomSheet extends ConsumerWidget {
                 ],
               ),
             ),
+            const Divider(height: 1),
             Expanded(
               child: logsAsync.when(
                 loading: () => const Center(child: CircularProgressIndicator()),
                 error: (e, _) => Center(
-                  child: Text(
-                    'Ошибка загрузки истории: ${ApiException.fromDioException(e).message}',
-                    textAlign: TextAlign.center,
+                  child: Padding(
+                    padding: const EdgeInsets.all(20),
+                    child: Text(
+                      'Ошибка загрузки истории: ${ApiException.fromDioException(e).message}',
+                      textAlign: TextAlign.center,
+                    ),
                   ),
                 ),
                 data: (logs) {
@@ -2359,31 +2782,26 @@ class _AuditLogsBottomSheet extends ConsumerWidget {
                     controller: scrollController,
                     padding: const EdgeInsets.symmetric(
                       horizontal: 16,
-                      vertical: 8,
+                      vertical: 14,
                     ),
                     itemCount: logs.length,
                     itemBuilder: (context, index) {
                       final log = logs[index];
+                      final normalizedType = log.eventType.trim().toUpperCase();
                       final localDate = log.createdAt.isUtc
                           ? log.createdAt.toLocal()
                           : log.createdAt;
                       final timeStr = DateFormat('dd.MM.yyyy HH:mm')
                           .format(localDate);
 
-                      final payloadData = log.payload;
-                      final newStatus = payloadData['newStatus']?.toString();
-                      final workerAssignedId =
-                          (payloadData['workerAssigned'] ??
-                                  payloadData['workerId'])
-                              ?.toString();
-                      final newBudget = payloadData['newBudget']?.toString();
-                      final sentCount = payloadData['sentCount']?.toString();
-                      final photosCount = payloadData['completionPhotosCount']
-                          ?.toString();
+                      final payload = log.payload;
+                      final newStatus = _nonEmptyString(payload['newStatus']);
+                      final workerAssignedId = _nonEmptyString(
+                        payload['workerAssigned'] ?? payload['workerId'],
+                      );
 
                       String? assignedName;
-                      if (workerAssignedId != null &&
-                          workerAssignedId.isNotEmpty) {
+                      if (workerAssignedId != null) {
                         assignedName =
                             (workerAssignedId == job.workerId &&
                                 job.workerName != null)
@@ -2391,151 +2809,144 @@ class _AuditLogsBottomSheet extends ConsumerWidget {
                             : 'ID: ${workerAssignedId.length >= 8 ? workerAssignedId.substring(0, 8) : workerAssignedId}...';
                       }
 
-                      final dotColor = _getEventColor(log.eventType, newStatus);
                       final isCreationEvent =
-                          log.eventType == 'JOB_CREATED_BY_CUSTOMER';
-                      final showDetailsBox =
-                          newStatus != null ||
-                          assignedName != null ||
-                          newBudget != null ||
-                          sentCount != null ||
-                          photosCount != null ||
-                          isCreationEvent;
+                          normalizedType == 'JOB_CREATED_BY_CUSTOMER' ||
+                          normalizedType == 'JOB_CREATED';
 
-                      return Padding(
-                        padding: const EdgeInsets.only(bottom: 16.0),
+                      // Prefer server-enriched title, tone & detail lines when present
+                      final title = log.hasServerTitle
+                          ? log.displayTitle!
+                          : _formatEventName(normalizedType);
+                      final dotColor = _colorFromTone(
+                        log.displayTone,
+                        normalizedType,
+                        newStatus,
+                      );
+
+                      final List<Widget> detailLines;
+                      if (log.displayDetails.isNotEmpty) {
+                        final serverLabels = log.displayDetails
+                            .map((d) => d.label.toLowerCase())
+                            .toSet();
+                        detailLines = <Widget>[
+                          if (isCreationEvent &&
+                              job.customerName != null &&
+                              !serverLabels.contains('заказчик'))
+                            _detailText(
+                              'Заказчик: ${job.customerName}',
+                              color: Colors.blueGrey,
+                            ),
+                          for (final line in log.displayDetails)
+                            _detailText(
+                              line.label.isNotEmpty
+                                  ? '${line.label}: ${line.value}'
+                                  : line.value,
+                              color: _detailColorFromTone(line.tone),
+                              fontWeight: line.tone != 'neutral'
+                                  ? FontWeight.w600
+                                  : FontWeight.w500,
+                            ),
+                          if (assignedName != null &&
+                              !serverLabels.contains('исполнитель'))
+                            _detailText(
+                              'Исполнитель: $assignedName',
+                              color: Colors.blueGrey,
+                            ),
+                        ];
+                      } else {
+                        detailLines = _buildFallbackDetailLines(
+                          normalizedType: normalizedType,
+                          payload: payload,
+                          isCreationEvent: isCreationEvent,
+                          assignedName: assignedName,
+                        );
+                      }
+
+                      final isLast = index == logs.length - 1;
+
+                      return IntrinsicHeight(
                         child: Row(
-                          crossAxisAlignment: CrossAxisAlignment.start,
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
                             Column(
                               children: [
-                                Icon(
-                                  LucideIcons.circle_dot,
-                                  color: dotColor,
-                                  size: 16,
+                                Padding(
+                                  padding: const EdgeInsets.only(top: 2),
+                                  child: Icon(
+                                    LucideIcons.circle_dot,
+                                    color: dotColor,
+                                    size: 16,
+                                  ),
                                 ),
-                                if (index != logs.length - 1)
-                                  Container(
-                                    height: showDetailsBox ? 70 : 50,
-                                    width: 2,
-                                    color: dotColor.withValues(alpha: 0.2),
+                                if (!isLast)
+                                  Expanded(
+                                    child: Container(
+                                      width: 2,
+                                      margin: const EdgeInsets.symmetric(
+                                        vertical: 4,
+                                      ),
+                                      color: dotColor.withValues(alpha: 0.22),
+                                    ),
                                   ),
                               ],
                             ),
                             const SizedBox(width: 12),
                             Expanded(
-                              child: Column(
-                                crossAxisAlignment: CrossAxisAlignment.start,
-                                children: [
-                                  Text(
-                                    _formatEventName(log.eventType),
-                                    style: const TextStyle(
-                                      fontWeight: FontWeight.bold,
+                              child: Padding(
+                                padding: EdgeInsets.only(
+                                  bottom: isLast ? 8.0 : 18.0,
+                                ),
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      title,
+                                      style: const TextStyle(
+                                        fontWeight: FontWeight.bold,
+                                        fontSize: 14,
+                                        color: Color(0xFF0F172A),
+                                      ),
                                     ),
-                                  ),
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    timeStr,
-                                    style: const TextStyle(
-                                      color: Colors.grey,
-                                      fontSize: 12,
+                                    const SizedBox(height: 3),
+                                    Text(
+                                      timeStr,
+                                      style: const TextStyle(
+                                        color: Color(0xFF64748B),
+                                        fontSize: 12,
+                                      ),
                                     ),
-                                  ),
-                                  if (showDetailsBox)
-                                    Container(
-                                      margin: const EdgeInsets.only(top: 8),
-                                      padding: const EdgeInsets.all(8),
-                                      decoration: BoxDecoration(
-                                        color: Colors.grey.shade50,
-                                        borderRadius: BorderRadius.circular(8),
-                                        border: Border.all(
-                                          color: Colors.grey.shade200,
+                                    if (detailLines.isNotEmpty)
+                                      Container(
+                                        width: double.infinity,
+                                        margin: const EdgeInsets.only(top: 8),
+                                        padding: const EdgeInsets.all(10),
+                                        decoration: BoxDecoration(
+                                          color: const Color(0xFFF8FAFC),
+                                          borderRadius: BorderRadius.circular(
+                                            10,
+                                          ),
+                                          border: Border.all(
+                                            color: const Color(0xFFE2E8F0),
+                                          ),
+                                        ),
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.start,
+                                          children: [
+                                            for (
+                                              int i = 0;
+                                              i < detailLines.length;
+                                              i++
+                                            ) ...[
+                                              if (i > 0)
+                                                const SizedBox(height: 4),
+                                              detailLines[i],
+                                            ],
+                                          ],
                                         ),
                                       ),
-                                      child: Column(
-                                        crossAxisAlignment:
-                                            CrossAxisAlignment.start,
-                                        children: [
-                                          if (isCreationEvent &&
-                                              job.customerName != null)
-                                            Text(
-                                              'Заказчик: ${job.customerName}',
-                                              style: const TextStyle(
-                                                fontSize: 13,
-                                                color: Colors.blueGrey,
-                                              ),
-                                            ),
-                                          if (newStatus != null)
-                                            Padding(
-                                              padding: EdgeInsets.only(
-                                                top: isCreationEvent ? 4.0 : 0,
-                                              ),
-                                              child: Text(
-                                                'Новый статус: ${statusTranslator(newStatus)}',
-                                                style: const TextStyle(
-                                                  fontSize: 13,
-                                                  fontWeight: FontWeight.w500,
-                                                ),
-                                              ),
-                                            ),
-                                          if (newBudget != null)
-                                            Padding(
-                                              padding: const EdgeInsets.only(
-                                                top: 4.0,
-                                              ),
-                                              child: Text(
-                                                'Новая цена: $newBudget ₽',
-                                                style: const TextStyle(
-                                                  fontSize: 13,
-                                                  fontWeight: FontWeight.w600,
-                                                ),
-                                              ),
-                                            ),
-                                          if (sentCount != null)
-                                            Padding(
-                                              padding: const EdgeInsets.only(
-                                                top: 4.0,
-                                              ),
-                                              child: Text(
-                                                'Охвачено мастеров: $sentCount чел.',
-                                                style: const TextStyle(
-                                                  fontSize: 13,
-                                                  color: Colors.indigo,
-                                                  fontWeight: FontWeight.w600,
-                                                ),
-                                              ),
-                                            ),
-                                          if (photosCount != null)
-                                            Padding(
-                                              padding: const EdgeInsets.only(
-                                                top: 4.0,
-                                              ),
-                                              child: Text(
-                                                'Прикреплено фото ПОСЛЕ: $photosCount шт.',
-                                                style: const TextStyle(
-                                                  fontSize: 13,
-                                                  color: Colors.green,
-                                                  fontWeight: FontWeight.w600,
-                                                ),
-                                              ),
-                                            ),
-                                          if (assignedName != null)
-                                            Padding(
-                                              padding: const EdgeInsets.only(
-                                                top: 4.0,
-                                              ),
-                                              child: Text(
-                                                'Исполнитель: $assignedName',
-                                                style: const TextStyle(
-                                                  fontSize: 13,
-                                                  color: Colors.blueGrey,
-                                                ),
-                                              ),
-                                            ),
-                                        ],
-                                      ),
-                                    ),
-                                ],
+                                  ],
+                                ),
                               ),
                             ),
                           ],
@@ -2549,6 +2960,22 @@ class _AuditLogsBottomSheet extends ConsumerWidget {
           ],
         );
       },
+    );
+  }
+
+  Widget _detailText(
+    String text, {
+    Color color = const Color(0xFF0F172A),
+    FontWeight fontWeight = FontWeight.normal,
+  }) {
+    return Text(
+      text,
+      style: TextStyle(
+        fontSize: 13,
+        color: color,
+        fontWeight: fontWeight,
+        height: 1.35,
+      ),
     );
   }
 }

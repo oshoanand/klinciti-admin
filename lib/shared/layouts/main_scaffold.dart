@@ -112,7 +112,7 @@ class _MainScaffoldState extends ConsumerState<MainScaffold> {
               children: [
                 Expanded(
                   child: _NavItem(
-                    icon: LucideIcons.briefcase,
+                    icon: LucideIcons.house,
                     label: 'Заказы',
                     isSelected: currentIndex == 0 && !_isDrawerOpen,
                     onTap: () => _onTabClick(0),
@@ -128,7 +128,7 @@ class _MainScaffoldState extends ConsumerState<MainScaffold> {
                 ),
                 Expanded(
                   child: _NavItem(
-                    icon: LucideIcons.hard_hat,
+                    icon: LucideIcons.chef_hat,
                     label: 'Работники',
                     isSelected: currentIndex == 2 && !_isDrawerOpen,
                     onTap: () => _onTabClick(2),
@@ -177,7 +177,7 @@ class _NavItem extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final color = isSelected ? const Color(0xFF0F172A) : Colors.grey.shade400;
+    final color = isSelected ? const Color(0xFFFF5543) : Colors.grey.shade500;
 
     return Semantics(
       button: true,

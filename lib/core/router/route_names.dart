@@ -48,6 +48,8 @@ class AppRoutes {
   static const String cashMonitor = '/admin/cash-monitor';
   static const String cashSettings = '/admin/cash-settings';
 
+  static const String adminReviews = '/admin/reviews';
+
   // ==========================================
   // TYPED PATH BUILDERS (Safe Deep-Link Helpers)
   // ==========================================

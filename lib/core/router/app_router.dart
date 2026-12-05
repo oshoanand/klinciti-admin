@@ -51,6 +51,9 @@ import '../../features/cash_control/presentation/admin_cash_monitor_screen.dart'
 import '../../features/cash_control/presentation/admin_cash_settings_screen.dart';
 import '../../features/finance/presentation/finance_screen.dart';
 
+// --- Review  ---
+import '../../features/reviews/presentation/admin_reviews_screen.dart';
+
 // ==========================================
 // 1. GLOBAL NAVIGATOR KEY
 // ==========================================
@@ -379,6 +382,17 @@ final routerProvider = Provider<GoRouter>((ref) {
         path: AppRoutes.notifications,
         parentNavigatorKey: rootNavigatorKey,
         builder: (context, state) => const NotificationsScreen(),
+      ),
+
+      // --- Reviews
+      GoRoute(
+        path: AppRoutes.adminReviews,
+        parentNavigatorKey: rootNavigatorKey,
+        builder: (context, state) {
+          final tab = state.uri.queryParameters['tab']?.toLowerCase();
+          final initialTab = tab == 'appeals' ? 1 : (tab == 'settings' ? 2 : 0);
+          return AdminReviewsScreen(initialTabIndex: initialTab);
+        },
       ),
 
       // --- Chat Detail (Supports BOTH `/chat/:sessionId` AND `/chat/:sessionId/:partnerId`) ---

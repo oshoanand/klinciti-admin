@@ -126,7 +126,7 @@ class _ForgotPasswordScreenState extends ConsumerState<ForgotPasswordScreen> {
                 ),
                 const SizedBox(height: 8),
                 Text(
-                  'Введите ваш email или телефон, и мы отправим 6-значный код подтверждения.',
+                  'Введите ваш Телефон или электронная почта, и мы отправим 6-значный код подтверждения.',
                   style: TextStyle(
                     color: Colors.grey.shade600,
                     fontSize: 15,
@@ -140,8 +140,8 @@ class _ForgotPasswordScreenState extends ConsumerState<ForgotPasswordScreen> {
                   textInputAction: TextInputAction.done,
                   onFieldSubmitted: (_) => _submit(),
                   decoration: InputDecoration(
-                    labelText: 'Email или телефон',
-                    hintText: 'admin@eventomir.ru или +7...',
+                    labelText: 'Телефон или электронная почта',
+                    hintText: '7..... или admin@klinciti.ru  ',
                     errorMaxLines: 2,
                     prefixIcon: const Icon(
                       LucideIcons.mail,

@@ -7,6 +7,7 @@ import '../../core/router/app_router.dart';
 import '../../core/router/route_names.dart';
 import '../../core/utils/phone_formatter.dart';
 import '../../features/auth/providers/auth_provider.dart';
+import '../../features/reviews/providers/admin_reviews_provider.dart';
 
 class ProfileDrawer extends ConsumerWidget {
   const ProfileDrawer({super.key});
@@ -49,7 +50,11 @@ class ProfileDrawer extends ConsumerWidget {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (dialogCtx) => AlertDialog(
-        title: const Text('Выйти из аккаунта?'),
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+        title: const Text(
+          'Выйти из аккаунта?',
+          style: TextStyle(fontWeight: FontWeight.w700),
+        ),
         content: const Text(
           'Вы перестанете получать системные push-уведомления на это устройство до повторного входа.',
         ),
@@ -58,9 +63,9 @@ class ProfileDrawer extends ConsumerWidget {
             onPressed: () => Navigator.pop(dialogCtx, false),
             child: const Text('Отмена'),
           ),
-          ElevatedButton(
-            style: ElevatedButton.styleFrom(
-              backgroundColor: Colors.red,
+          FilledButton(
+            style: FilledButton.styleFrom(
+              backgroundColor: const Color(0xFFDC2626),
               foregroundColor: Colors.white,
             ),
             onPressed: () => Navigator.pop(dialogCtx, true),
@@ -92,6 +97,14 @@ class ProfileDrawer extends ConsumerWidget {
     final isAdmin = ref.watch(isSuperAdminProvider);
     final isSupport = role == 'SUPPORT';
 
+    final int reviewActionCount = (isAuthenticated && (isAdmin || isSupport))
+        ? ref.watch(
+            adminReviewStatsProvider.select(
+              (a) => a.valueOrNull?.actionRequiredCount ?? 0,
+            ),
+          )
+        : 0;
+
     final String avatarUrl = (user?['image'] ?? user?['photo'] ?? '')
         .toString()
         .trim();
@@ -101,251 +114,328 @@ class ProfileDrawer extends ConsumerWidget {
     final String? mobile = user?['mobile']?.toString().trim();
     final String? email = user?['email']?.toString().trim();
 
-    final double drawerWidth = (MediaQuery.sizeOf(context).width * 0.85).clamp(
-      260.0,
+    final double topInset = MediaQuery.paddingOf(context).top;
+    final double drawerWidth = (MediaQuery.sizeOf(context).width * 0.86).clamp(
+      272.0,
       360.0,
     );
 
+    const drawerRadius = BorderRadius.horizontal(right: Radius.circular(22));
+
+    final List<Widget> financeItems = [
+      if (isAdmin || isSupport)
+        _MenuItem(
+          icon: LucideIcons.banknote,
+          iconColor: const Color(0xFFEA580C),
+          title: 'Наличные и комиссии',
+          subtitle: 'Долги исполнителей, прием оплат и споры',
+          onTap: () => _closeAndPush(context, AppRoutes.cashMonitor),
+        ),
+      if (isAdmin) ...[
+        _MenuItem(
+          icon: LucideIcons.sliders_horizontal,
+          iconColor: const Color(0xFF2563EB),
+          title: 'Комиссии и блокировки',
+          subtitle: 'Ставки %, лимиты долга и сроки просрочки',
+          onTap: () => _closeAndPush(context, AppRoutes.cashSettings),
+        ),
+        _MenuItem(
+          icon: LucideIcons.receipt_text,
+          iconColor: const Color(0xFF0F766E),
+          title: 'Платежи и транзакции',
+          subtitle: 'Реестр T-Bank, возвраты и статусы',
+          onTap: () => _closeAndPush(context, '${AppRoutes.finance}?tab=0'),
+        ),
+        _MenuItem(
+          icon: LucideIcons.landmark,
+          iconColor: const Color(0xFFD97706),
+          title: 'Управление финансами',
+          subtitle: 'График выплат, комиссия и Kill Switch',
+          onTap: () => _closeAndPush(context, '${AppRoutes.finance}?tab=1'),
+        ),
+      ],
+    ];
+
+    final List<Widget> managementItems = [
+      if (isAdmin || isSupport)
+        _MenuItem(
+          icon: LucideIcons.star,
+          iconColor: const Color(0xFFD97706),
+          title: 'Модерация отзывов',
+          subtitle: 'Оценки, жалобы, ответы и правила',
+          badgeCount: reviewActionCount,
+          onTap: () => _closeAndPush(context, AppRoutes.adminReviews),
+        ),
+      _MenuItem(
+        icon: LucideIcons.user_pen,
+        iconColor: const Color(0xFF334155),
+        title: 'Редактировать профиль',
+        subtitle: 'Личные настройки и данные',
+        onTap: () => _closeAndPush(context, AppRoutes.profileEdit),
+      ),
+      if (isAdmin)
+        _MenuItem(
+          icon: LucideIcons.layout_list,
+          iconColor: const Color(0xFF4F46E5),
+          title: 'Категории',
+          subtitle: 'Управление услугами',
+          onTap: () => _closeAndPush(context, AppRoutes.categories),
+        ),
+      _MenuItem(
+        icon: LucideIcons.users,
+        iconColor: const Color(0xFF0284C7),
+        title: 'Сотрудники',
+        subtitle: 'Управление админами и поддержкой',
+        onTap: () => _closeAndPush(context, AppRoutes.staffList),
+      ),
+    ];
+
     return Drawer(
       width: drawerWidth,
-      backgroundColor: Colors.white,
-      shape: const RoundedRectangleBorder(
-        borderRadius: BorderRadius.horizontal(right: Radius.circular(16)),
-      ),
-      child: SafeArea(
+      backgroundColor: const Color(0xFFF8FAFC),
+      shape: const RoundedRectangleBorder(borderRadius: drawerRadius),
+      child: ClipRRect(
+        borderRadius: drawerRadius,
         child: Column(
           children: [
-            // Compact top bar with close button
-            Padding(
-              padding: const EdgeInsets.fromLTRB(16, 10, 8, 4),
-              child: Row(
+            // ============================================================
+            // FULL-BLEED COMPACT TOP BAR + PROFILE HEADER (NO UPPER GAP)
+            // ============================================================
+            Container(
+              width: double.infinity,
+              padding: EdgeInsets.fromLTRB(
+                18,
+                topInset + 8,
+                12,
+                isAuthenticated ? 18 : 10,
+              ),
+              decoration: const BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topLeft,
+                  end: Alignment.bottomRight,
+                  colors: [Color(0xFF0F172A), Color(0xFF1E293B)],
+                ),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Expanded(
-                    child: Padding(
-                      padding: EdgeInsets.only(left: 8),
-                      child: Text(
-                        'Меню',
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 17,
-                          fontWeight: FontWeight.w800,
-                          color: Color(0xFF0F172A),
+                  // Compact colored top bar with close button only
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.end,
+                    children: [
+                      Material(
+                        color: Colors.white.withValues(alpha: 0.1),
+                        shape: const CircleBorder(),
+                        child: InkWell(
+                          customBorder: const CircleBorder(),
+                          onTap: () => Navigator.of(context).pop(),
+                          child: const Padding(
+                            padding: EdgeInsets.all(7),
+                            child: Icon(
+                              LucideIcons.x,
+                              size: 18,
+                              color: Colors.white,
+                            ),
+                          ),
                         ),
                       ),
-                    ),
+                    ],
                   ),
-                  IconButton(
-                    icon: const Icon(LucideIcons.x, color: Color(0xFF64748B)),
-                    onPressed: () => Navigator.of(context).pop(),
-                  ),
-                ],
-              ),
-            ),
 
-            Expanded(
-              child: ListView(
-                padding: const EdgeInsets.fromLTRB(16, 4, 16, 24),
-                children: [
                   if (isAuthenticated) ...[
-                    // ==========================================
-                    // LOGGED IN HEADER (READ-ONLY AVATAR)
-                    // ==========================================
-                    Container(
-                      padding: const EdgeInsets.all(16),
-                      margin: const EdgeInsets.only(bottom: 20, top: 4),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFFF8FAFC),
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(color: Colors.grey.shade200),
-                      ),
-                      child: Row(
-                        children: [
-                          Container(
-                            width: 68,
-                            height: 68,
-                            decoration: BoxDecoration(
-                              color: const Color(0xFF0F172A)
-                                  .withValues(alpha: 0.08),
-                              shape: BoxShape.circle,
+                    const SizedBox(height: 6),
+                    Row(
+                      crossAxisAlignment: CrossAxisAlignment.center,
+                      children: [
+                        Container(
+                          width: 58,
+                          height: 58,
+                          padding: const EdgeInsets.all(2),
+                          decoration: BoxDecoration(
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.28),
+                              width: 1.5,
                             ),
-                            child: ClipOval(
+                          ),
+                          child: ClipOval(
+                            child: Container(
+                              color: Colors.white.withValues(alpha: 0.1),
                               child: hasAvatar
                                   ? Image.network(
                                       avatarUrl,
-                                      width: 68,
-                                      height: 68,
-                                      cacheWidth: 160,
-                                      cacheHeight: 160,
+                                      width: 80,
+                                      height: 80,
+                                      cacheWidth: 180,
+                                      cacheHeight: 180,
                                       fit: BoxFit.cover,
                                       errorBuilder: (_, __, ___) => const Icon(
                                         LucideIcons.user,
-                                        color: Color(0xFF0F172A),
-                                        size: 28,
+                                        color: Colors.white,
+                                        size: 26,
                                       ),
                                     )
                                   : const Icon(
                                       LucideIcons.user,
-                                      color: Color(0xFF0F172A),
-                                      size: 28,
+                                      color: Colors.white,
+                                      size: 26,
                                     ),
                             ),
                           ),
-                          const SizedBox(width: 14),
-                          Expanded(
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
+                        ),
+                        const SizedBox(width: 16),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 16.5,
+                                  letterSpacing: -0.2,
+                                  color: Colors.white,
+                                ),
+                              ),
+                              const SizedBox(height: 5),
+                              Container(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 8,
+                                  vertical: 2.5,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: isAdmin
+                                      ? const Color(0xFF38BDF8)
+                                            .withValues(alpha: 0.18)
+                                      : const Color(0xFF34D399)
+                                            .withValues(alpha: 0.18),
+                                  borderRadius: BorderRadius.circular(20),
+                                  border: Border.all(
+                                    color:
+                                        (isAdmin
+                                                ? const Color(0xFF38BDF8)
+                                                : const Color(0xFF34D399))
+                                            .withValues(alpha: 0.35),
+                                  ),
+                                ),
+                                child: Text(
+                                  _roleLabel(role, isAdmin),
+                                  style: TextStyle(
+                                    fontSize: 11,
+                                    fontWeight: FontWeight.w600,
+                                    color: isAdmin
+                                        ? const Color(0xFFBAE6FD)
+                                        : const Color(0xFFA7F3D0),
+                                  ),
+                                ),
+                              ),
+                              if (mobile != null && mobile.isNotEmpty) ...[
+                                const SizedBox(height: 6),
                                 Text(
-                                  name,
+                                  PhoneFormatter.format(mobile),
                                   maxLines: 1,
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(
-                                    fontWeight: FontWeight.bold,
-                                    fontSize: 17,
-                                    color: Color(0xFF0F172A),
+                                    color: Color(0xFFCBD5E1),
+                                    fontSize: 12.5,
+                                    fontWeight: FontWeight.w500,
                                   ),
                                 ),
-                                const SizedBox(height: 4),
-                                Container(
-                                  padding: const EdgeInsets.symmetric(
-                                    horizontal: 8,
-                                    vertical: 2,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color:
-                                        (isAdmin
-                                                ? const Color(0xFF0F172A)
-                                                : const Color(0xFF2563EB))
-                                            .withValues(alpha: 0.1),
-                                    borderRadius: BorderRadius.circular(8),
-                                  ),
-                                  child: Text(
-                                    _roleLabel(role, isAdmin),
-                                    style: TextStyle(
-                                      fontSize: 11,
-                                      fontWeight: FontWeight.w700,
-                                      color: isAdmin
-                                          ? const Color(0xFF0F172A)
-                                          : const Color(0xFF2563EB),
-                                    ),
-                                  ),
-                                ),
-                                if (mobile != null && mobile.isNotEmpty) ...[
-                                  const SizedBox(height: 4),
-                                  Text(
-                                    PhoneFormatter.format(mobile),
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      color: Colors.grey,
-                                      fontSize: 13,
-                                      fontWeight: FontWeight.w500,
-                                    ),
-                                  ),
-                                ],
-                                if (email != null && email.isNotEmpty)
-                                  Text(
-                                    email,
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: const TextStyle(
-                                      color: Colors.grey,
-                                      fontSize: 12,
-                                    ),
-                                  ),
                               ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-
-                    // ==========================================
-                    // FINANCE, CASH & PAYMENTS SECTION
-                    // ==========================================
-                    if (isAdmin || isSupport) ...[
-                      const _SectionHeader(title: 'Финансы и платежи'),
-                      _MenuItem(
-                        icon: LucideIcons.banknote,
-                        iconColor: const Color(0xFFE0780F),
-                        title: 'Наличные и комиссии',
-                        subtitle: 'Долги исполнителей, прием оплат и споры',
-                        onTap: () =>
-                            _closeAndPush(context, AppRoutes.cashMonitor),
-                      ),
-                      if (isAdmin) ...[
-                        _MenuItem(
-                          icon: LucideIcons.sliders_horizontal,
-                          iconColor: const Color(0xFF2563EB),
-                          title: 'Настройки комиссий и блокировок',
-                          subtitle: 'Ставки %, лимиты долга и дни просрочки',
-                          onTap: () =>
-                              _closeAndPush(context, AppRoutes.cashSettings),
-                        ),
-                        _MenuItem(
-                          icon: LucideIcons.receipt_text,
-                          iconColor: const Color(0xFF0F766E),
-                          title: 'История платежей и транзакций',
-                          subtitle: 'Реестр T-Bank, возвраты и статусы',
-                          onTap: () => _closeAndPush(
-                            context,
-                            '${AppRoutes.finance}?tab=0',
-                          ),
-                        ),
-                        _MenuItem(
-                          icon: LucideIcons.landmark,
-                          iconColor: const Color(0xFFD97706),
-                          title: 'Управление финансами',
-                          subtitle: 'График выплат, комиссия и Kill Switch',
-                          onTap: () => _closeAndPush(
-                            context,
-                            '${AppRoutes.finance}?tab=1',
+                              if (email != null && email.isNotEmpty)
+                                Text(
+                                  email,
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: const TextStyle(
+                                    color: Color(0xFF94A3B8),
+                                    fontSize: 11.5,
+                                  ),
+                                ),
+                            ],
                           ),
                         ),
                       ],
-                      const Divider(height: 28, color: Color(0xFFF1F5F9)),
-                    ],
-
-                    // ==========================================
-                    // GENERAL MANAGEMENT SECTION
-                    // ==========================================
-                    const _SectionHeader(title: 'Управление'),
-                    _MenuItem(
-                      icon: LucideIcons.user_pen,
-                      title: 'Редактировать профиль',
-                      subtitle: 'Настройки и данные',
-                      onTap: () =>
-                          _closeAndPush(context, AppRoutes.profileEdit),
-                    ),
-                    if (isAdmin)
-                      _MenuItem(
-                        icon: LucideIcons.users,
-                        title: 'Сотрудники',
-                        subtitle: 'Управление админами и поддержкой',
-                        onTap: () =>
-                            _closeAndPush(context, AppRoutes.staffList),
-                      ),
-                    _MenuItem(
-                      icon: LucideIcons.layout_list,
-                      title: 'Категории',
-                      subtitle: 'Управление услугами',
-                      onTap: () => _closeAndPush(context, AppRoutes.categories),
-                    ),
-
-                    const Divider(height: 32, color: Color(0xFFF1F5F9)),
-                    _MenuItem(
-                      icon: LucideIcons.log_out,
-                      title: 'Выйти',
-                      subtitle: 'Завершить сеанс',
-                      iconColor: Colors.red,
-                      isDestructive: true,
-                      onTap: () => _confirmAndLogout(context, ref),
                     ),
                   ],
                 ],
               ),
             ),
+
+            // ============================================================
+            // SCROLLABLE GROUPED NAVIGATION CARDS
+            // ============================================================
+            Expanded(
+              child: ListView(
+                padding: const EdgeInsets.fromLTRB(14, 16, 14, 16),
+                children: [
+                  if (isAuthenticated) ...[
+                    if (financeItems.isNotEmpty) ...[
+                      const _SectionHeader(title: 'Финансы и платежи'),
+                      _MenuCardGroup(children: financeItems),
+                      const SizedBox(height: 18),
+                    ],
+                    const _SectionHeader(title: 'Управление'),
+                    _MenuCardGroup(children: managementItems),
+                  ],
+                ],
+              ),
+            ),
+
+            // ============================================================
+            // PINNED LOGOUT FOOTER
+            // ============================================================
+            if (isAuthenticated)
+              Container(
+                decoration: const BoxDecoration(
+                  color: Colors.white,
+                  border: Border(top: BorderSide(color: Color(0xFFE2E8F0))),
+                ),
+                child: SafeArea(
+                  top: false,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(14, 8, 14, 10),
+                    child: Material(
+                      color: const Color(0xFFFEF2F2),
+                      borderRadius: BorderRadius.circular(14),
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(14),
+                        onTap: () => _confirmAndLogout(context, ref),
+                        child: const Padding(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 12,
+                          ),
+                          child: Row(
+                            children: [
+                              Icon(
+                                LucideIcons.log_out,
+                                size: 19,
+                                color: Color(0xFFDC2626),
+                              ),
+                              SizedBox(width: 12),
+                              Expanded(
+                                child: Text(
+                                  'Выйти из аккаунта',
+                                  maxLines: 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(
+                                    fontSize: 14,
+                                    fontWeight: FontWeight.w600,
+                                    color: Color(0xFFDC2626),
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
           ],
         ),
       ),
@@ -361,7 +451,7 @@ class _SectionHeader extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return Padding(
-      padding: const EdgeInsets.only(left: 8, bottom: 6),
+      padding: const EdgeInsets.only(left: 6, bottom: 8),
       child: Text(
         title.toUpperCase(),
         maxLines: 1,
@@ -369,8 +459,49 @@ class _SectionHeader extends StatelessWidget {
         style: const TextStyle(
           fontSize: 11,
           fontWeight: FontWeight.w700,
-          letterSpacing: 0.8,
-          color: Color(0xFF94A3B8),
+          letterSpacing: 0.9,
+          color: Color(0xFF64748B),
+        ),
+      ),
+    );
+  }
+}
+
+class _MenuCardGroup extends StatelessWidget {
+  final List<Widget> children;
+
+  const _MenuCardGroup({required this.children});
+
+  @override
+  Widget build(BuildContext context) {
+    return Container(
+      decoration: BoxDecoration(
+        color: Colors.white,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: const Color(0xFFE2E8F0)),
+        boxShadow: [
+          BoxShadow(
+            color: const Color(0xFF0F172A).withValues(alpha: 0.03),
+            blurRadius: 10,
+            offset: const Offset(0, 2),
+          ),
+        ],
+      ),
+      child: ClipRRect(
+        borderRadius: BorderRadius.circular(15),
+        child: Column(
+          children: [
+            for (int i = 0; i < children.length; i++) ...[
+              children[i],
+              if (i < children.length - 1)
+                const Divider(
+                  height: 1,
+                  indent: 62,
+                  endIndent: 14,
+                  color: Color(0xFFF1F5F9),
+                ),
+            ],
+          ],
         ),
       ),
     );
@@ -382,7 +513,7 @@ class _MenuItem extends StatelessWidget {
   final String title;
   final String subtitle;
   final Color iconColor;
-  final bool isDestructive;
+  final int badgeCount;
   final VoidCallback onTap;
 
   const _MenuItem({
@@ -390,65 +521,87 @@ class _MenuItem extends StatelessWidget {
     required this.title,
     required this.subtitle,
     this.iconColor = const Color(0xFF0F172A),
-    this.isDestructive = false,
+    this.badgeCount = 0,
     required this.onTap,
   });
 
   @override
   Widget build(BuildContext context) {
-    final Color effectiveColor = isDestructive ? Colors.red : iconColor;
-
-    return InkWell(
-      onTap: onTap,
-      borderRadius: BorderRadius.circular(16),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 8),
-        child: Row(
-          children: [
-            Container(
-              padding: const EdgeInsets.all(12),
-              decoration: BoxDecoration(
-                color: effectiveColor.withValues(alpha: 0.1),
-                borderRadius: BorderRadius.circular(14),
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        onTap: onTap,
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 12),
+          child: Row(
+            children: [
+              Container(
+                width: 38,
+                height: 38,
+                decoration: BoxDecoration(
+                  color: iconColor.withValues(alpha: 0.1),
+                  borderRadius: BorderRadius.circular(11),
+                ),
+                child: Icon(icon, color: iconColor, size: 19),
               ),
-              child: Icon(icon, color: effectiveColor, size: 22),
-            ),
-            const SizedBox(width: 14),
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    title,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w600,
+                        fontSize: 14,
+                        color: Color(0xFF0F172A),
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      subtitle,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Color(0xFF64748B),
+                        height: 1.25,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              if (badgeCount > 0) ...[
+                const SizedBox(width: 6),
+                Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 8,
+                    vertical: 2,
+                  ),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFFDC2626),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Text(
+                    badgeCount > 99 ? '99+' : '$badgeCount',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 11,
                       fontWeight: FontWeight.bold,
-                      fontSize: 14.5,
-                      color: isDestructive
-                          ? Colors.red
-                          : const Color(0xFF0F172A),
                     ),
                   ),
-                  const SizedBox(height: 2),
-                  Text(
-                    subtitle,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 12.5, color: Colors.grey),
-                  ),
-                ],
-              ),
-            ),
-            if (!isDestructive) ...[
+                ),
+              ],
               const SizedBox(width: 4),
               const Icon(
                 LucideIcons.chevron_right,
-                size: 18,
+                size: 17,
                 color: Color(0xFFCBD5E1),
               ),
             ],
-          ],
+          ),
         ),
       ),
     );

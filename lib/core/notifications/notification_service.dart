@@ -11,7 +11,16 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
 import '../../features/auth/providers/auth_provider.dart';
+import '../../features/cash_control/providers/admin_cash_control_provider.dart';
 import '../../features/chat/providers/active_chat_provider.dart';
+import '../../features/jobs/providers/job_detail_provider.dart'
+    show jobDetailProvider;
+import '../../features/jobs/providers/job_provider.dart'
+    show jobStatsProvider, jobsListProvider;
+import '../../features/reviews/providers/admin_reviews_provider.dart'
+    show adminReviewStatsProvider, adminReviewsListProvider;
+import '../../features/workers/providers/workers_provider.dart'
+    show workerDetailProvider, workerStatsProvider;
 import '../network/api_client.dart';
 import '../router/app_router.dart';
 import '../router/route_names.dart';
@@ -33,8 +42,9 @@ final notificationServiceProvider = Provider<NotificationService>((ref) {
   return service;
 });
 
-class NotificationService {
-  static const String _androidChannelId = 'klinciti_high_priority';
+class NotificationService with WidgetsBindingObserver {
+  static const String _urgentChannelId = 'klinciti_high_priority';
+  static const String _generalChannelId = 'klinciti_general';
   static const Duration _dedupeWindow = Duration(seconds: 60);
 
   static const Set<String> _shellBranchPaths = {
@@ -42,6 +52,18 @@ class NotificationService {
     AppRoutes.customers,
     AppRoutes.workers,
     AppRoutes.chatList,
+  };
+
+  static const List<String> _superAdminOnlyPrefixes = [
+    AppRoutes.finance,
+    AppRoutes.cashSettings,
+    AppRoutes.staffList,
+    '/admin/broadcast',
+  ];
+
+  static const Set<String> _reviewSubTypes = {
+    'ADMIN_REVIEW_ALERT',
+    'ADMIN_REVIEW_APPEAL',
   };
 
   final FirebaseMessaging _fcm = FirebaseMessaging.instance;
@@ -62,6 +84,7 @@ class NotificationService {
   bool _isInitialized = false;
   bool _isLocalPluginReady = false;
   bool _isDisposed = false;
+  bool _isAppInForeground = true;
   String? _lastRegisteredToken;
   String? _lastRegisteredUserId;
 
@@ -72,8 +95,14 @@ class NotificationService {
     this._socketService,
   );
 
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _isAppInForeground = state == AppLifecycleState.resumed;
+  }
+
   void dispose() {
     _isDisposed = true;
+    WidgetsBinding.instance.removeObserver(this);
     _socketService.stopListening('notification', _handleSocketMessage);
     _tokenRefreshSub?.cancel();
     _onMessageSub?.cancel();
@@ -84,6 +113,12 @@ class NotificationService {
     if (_isInitialized || _isDisposed) return;
     _isInitialized = true;
 
+    WidgetsBinding.instance.addObserver(this);
+    final currentLifecycle = WidgetsBinding.instance.lifecycleState;
+    _isAppInForeground =
+        currentLifecycle == null ||
+        currentLifecycle == AppLifecycleState.resumed;
+
     await _initLocalNotifications();
     _socketService.listen('notification', _handleSocketMessage);
 
@@ -92,6 +127,7 @@ class NotificationService {
       if (_isDisposed) return;
       final data = Map<String, dynamic>.from(msg.data);
       if (!_matchesAdminContext(data)) return;
+      _refreshStateForEvent(data);
       _routeFromData(data);
     });
 
@@ -136,7 +172,6 @@ class NotificationService {
         );
       }
 
-      // Register refreshed tokens only while a validated ADMIN session is active
       _tokenRefreshSub = _fcm.onTokenRefresh.listen((newToken) {
         if (_isDisposed || !_ref.read(isAuthenticatedProvider)) return;
         unawaited(_registerDeviceToken(newToken, forceRegister: true));
@@ -148,8 +183,6 @@ class NotificationService {
     }
   }
 
-  /// Waits for both `rootNavigatorKey` and `checkInitialAuth()` to complete
-  /// before routing a cold-start push tap.
   void _scheduleTerminatedRoute(Map<String, dynamic> data, {int attempt = 0}) {
     if (_isDisposed || attempt > 12) return;
 
@@ -163,6 +196,7 @@ class NotificationService {
         return;
       }
 
+      _refreshStateForEvent(data);
       _routeFromData(data);
     });
   }
@@ -170,22 +204,38 @@ class NotificationService {
   Future<void> _initLocalNotifications() async {
     if (_isLocalPluginReady) return;
 
-    const AndroidNotificationChannel channel = AndroidNotificationChannel(
-      _androidChannelId,
-      'Системные уведомления Admin',
-      description: 'Новые заявки, споры, модерация и финансовые оповещения',
-      importance: Importance.max,
-      enableVibration: true,
-      playSound: true,
-    );
-
-    await _localPlugin
+    final androidPlugin = _localPlugin
         .resolvePlatformSpecificImplementation<
           AndroidFlutterLocalNotificationsPlugin
-        >()
-        ?.createNotificationChannel(channel);
+        >();
 
-    const androidInit = AndroidInitializationSettings('@mipmap/ic_launcher');
+    await androidPlugin?.createNotificationChannel(
+      const AndroidNotificationChannel(
+        _urgentChannelId,
+        'Системные уведомления Admin',
+        description: 'Новые заявки, споры, модерация и финансовые оповещения',
+        importance: Importance.max,
+        enableVibration: true,
+        playSound: true,
+      ),
+    );
+
+    await androidPlugin?.createNotificationChannel(
+      const AndroidNotificationChannel(
+        _generalChannelId,
+        'Общие уведомления Admin',
+        description: 'Информационные оповещения и сводки',
+        importance: Importance.defaultImportance,
+        enableVibration: false,
+        playSound: true,
+      ),
+    );
+
+    // Switch to '@drawable/ic_stat_klinciti' once the monochrome vector drawable is added
+
+    const androidInit = AndroidInitializationSettings(
+      '@drawable/ic_stat_klinciti',
+    );
     const iosInit = DarwinInitializationSettings();
 
     await _localPlugin.initialize(
@@ -211,7 +261,6 @@ class NotificationService {
     return null;
   }
 
-  /// Accepts notifications targeted to ADMIN or unscoped system broadcasts.
   bool _matchesAdminContext(Map<String, dynamic> data) {
     final nested = _decodeJsonMap(data['data']);
     final raw =
@@ -223,7 +272,11 @@ class NotificationService {
             .trim()
             .toUpperCase();
     if (raw == null || raw.isEmpty) return true;
-    return raw == kAppContext || raw == 'ADMINISTRATOR' || raw == 'SUPPORT';
+    return raw == kAppContext ||
+        raw == 'ADMINISTRATOR' ||
+        raw == 'ADMIN' ||
+        raw == 'SUPER_ADMIN' ||
+        raw == 'SUPPORT';
   }
 
   String _currentAdminId() {
@@ -234,6 +287,51 @@ class NotificationService {
           .trim();
     } catch (_) {
       return '';
+    }
+  }
+
+  // ==============================================================
+  // LIVE RIVERPOD STATE INVALIDATION FOR ADMIN DASHBOARDS
+  // ==============================================================
+  void _refreshStateForEvent(Map<String, dynamic> data) {
+    if (_isDisposed || !_ref.read(isAuthenticatedProvider)) return;
+
+    final type = data['type']?.toString().trim().toUpperCase() ?? '';
+    final subType = data['subType']?.toString().trim().toUpperCase() ?? '';
+    final rawUrl = data['url']?.toString().trim() ?? '';
+    final jobId = (data['jobId'] ?? data['orderId'] ?? '').toString().trim();
+    final workerId = data['workerId']?.toString().trim() ?? '';
+
+    if (_reviewSubTypes.contains(subType) ||
+        rawUrl == AppRoutes.adminReviews ||
+        rawUrl.startsWith('${AppRoutes.adminReviews}?')) {
+      _ref.invalidate(adminReviewsListProvider);
+      _ref.invalidate(adminReviewStatsProvider);
+    }
+
+    if (type.contains('JOB') || subType.contains('SLA') || jobId.isNotEmpty) {
+      _ref.invalidate(jobStatsProvider);
+      _ref.invalidate(jobsListProvider);
+      if (jobId.isNotEmpty) {
+        _ref.invalidate(jobDetailProvider(jobId));
+      }
+    }
+
+    if (type.contains('WORKER') ||
+        type.contains('KYC') ||
+        subType.contains('MODERATION') ||
+        workerId.isNotEmpty) {
+      _ref.invalidate(workerStatsProvider);
+      if (workerId.isNotEmpty) {
+        _ref.invalidate(workerDetailProvider(workerId));
+      }
+    }
+
+    if (rawUrl.startsWith(AppRoutes.cashMonitor) ||
+        subType.startsWith('ADMIN_WORKER_') ||
+        subType == 'ADMIN_CASH_DISPUTE' ||
+        type.contains('CASH')) {
+      _ref.invalidate(adminCashMonitorProvider);
     }
   }
 
@@ -373,11 +471,20 @@ class NotificationService {
     required String title,
     required String body,
     required Map<String, dynamic> payloadData,
+    bool fromSocket = false,
   }) {
     if (_isDisposed || !_isLocalPluginReady) return;
     if (!_ref.read(isAuthenticatedProvider)) return;
     if (!_matchesAdminContext(payloadData)) return;
-    if (_shouldSuppressChatNotification(payloadData)) return;
+
+    // Always keep Admin dashboards synced even when backgrounded or chat banner is suppressed
+    _refreshStateForEvent(payloadData);
+
+    // Avoid racing Android/iOS native FCM banner while app is backgrounded
+    final isForeground =
+        _isAppInForeground &&
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+    if (fromSocket && !isForeground) return;
 
     final now = DateTime.now();
     _recentNotificationIds.removeWhere(
@@ -386,30 +493,49 @@ class NotificationService {
     if (_recentNotificationIds.containsKey(id)) return;
     _recentNotificationIds[id] = now;
 
+    if (_shouldSuppressChatNotification(payloadData)) return;
+
     String stringifiedPayload = '{}';
     try {
       stringifiedPayload = jsonEncode(payloadData);
     } catch (_) {}
 
+    final isUrgent =
+        (payloadData['urgency']?.toString().trim().toUpperCase() ?? 'URGENT') !=
+        'NORMAL';
+
+    // Matches Android FCM native notify(gcm.n.tag, 0) for atomic deduplication
+    final int notificationIntId = (!kIsWeb && Platform.isAndroid)
+        ? 0
+        : (id.hashCode & 0x7FFFFFFF);
+
     _localPlugin.show(
-      id.hashCode & 0x7FFFFFFF,
+      notificationIntId,
       title,
       body,
-      const NotificationDetails(
+      NotificationDetails(
         android: AndroidNotificationDetails(
-          _androidChannelId,
-          'Системные уведомления Admin',
-          channelDescription:
-              'Новые заявки, споры, модерация и финансовые оповещения',
-          importance: Importance.max,
-          priority: Priority.high,
-          enableVibration: true,
+          isUrgent ? _urgentChannelId : _generalChannelId,
+          isUrgent ? 'Системные уведомления Admin' : 'Общие уведомления Admin',
+          channelDescription: isUrgent
+              ? 'Новые заявки, споры, модерация и финансовые оповещения'
+              : 'Информационные оповещения и сводки',
+          icon: '@drawable/ic_stat_klinciti',
+          tag: id,
+          color: const Color(0xFF0F172A),
+          importance: isUrgent ? Importance.max : Importance.defaultImportance,
+          priority: isUrgent ? Priority.high : Priority.defaultPriority,
+          enableVibration: isUrgent,
           playSound: true,
         ),
+
         iOS: DarwinNotificationDetails(
           presentAlert: true,
           presentBadge: true,
-          presentSound: true,
+          presentSound: isUrgent,
+          interruptionLevel: isUrgent
+              ? InterruptionLevel.timeSensitive
+              : InterruptionLevel.active,
         ),
       ),
       payload: stringifiedPayload,
@@ -454,6 +580,7 @@ class NotificationService {
           'notificationId': data['notificationId'],
         if (data['appContext'] != null) 'appContext': data['appContext'],
         if (data['app_context'] != null) 'app_context': data['app_context'],
+        if (data['urgency'] != null) 'urgency': data['urgency'],
         if (data['type'] != null) 'type': data['type'],
         if (data['subType'] != null) 'subType': data['subType'],
         if (data['url'] != null) 'url': data['url'],
@@ -461,6 +588,7 @@ class NotificationService {
         if (data['partnerId'] != null) 'partnerId': data['partnerId'],
         if (data['jobId'] != null) 'jobId': data['jobId'],
         if (data['workerId'] != null) 'workerId': data['workerId'],
+        if (data['reviewId'] != null) 'reviewId': data['reviewId'],
         if (data['paymentId'] != null) 'paymentId': data['paymentId'],
       };
 
@@ -490,6 +618,7 @@ class NotificationService {
             mergedPayload['body']?.toString() ??
             '',
         payloadData: mergedPayload,
+        fromSocket: true,
       );
     } catch (e) {
       log('❌ Admin Socket Payload Parse Error: $e');
@@ -503,12 +632,19 @@ class NotificationService {
     final map = _decodeJsonMap(rawPayload);
     if (map == null || !_matchesAdminContext(map)) return;
 
+    _refreshStateForEvent(map);
     _routeFromData(map);
   }
 
   // ==============================================================
-  // ADMIN DEEP-LINK ROUTER (Shell-Branch Safe)
+  // ADMIN DEEP-LINK ROUTER (Shell-Branch & RBAC Safe)
   // ==============================================================
+  bool _canAccessPath(String path) {
+    final isSuperAdmin = _ref.read(isSuperAdminProvider);
+    if (isSuperAdmin) return true;
+    return !_superAdminOnlyPrefixes.any((prefix) => path.startsWith(prefix));
+  }
+
   void _routeFromData(Map<String, dynamic> data) {
     final context = _navigatorKey.currentContext;
     if (context == null || !context.mounted) return;
@@ -530,7 +666,23 @@ class NotificationService {
     final jobId = (data['jobId'] ?? data['orderId'])?.toString().trim();
     final workerId = data['workerId']?.toString().trim();
 
-    // 1. Cash Monitor alerts (debt caps, overdue workers, cash disputes)
+    // 1. Review Appeals & Moderation Alerts (must run BEFORE workerId/jobId checks)
+    if (subType == 'ADMIN_REVIEW_APPEAL') {
+      context.push('${AppRoutes.adminReviews}?tab=appeals');
+      return;
+    }
+    if (subType == 'ADMIN_REVIEW_ALERT' ||
+        rawUrl == AppRoutes.adminReviews ||
+        rawUrl.startsWith('${AppRoutes.adminReviews}?')) {
+      context.push(
+        rawUrl.startsWith(AppRoutes.adminReviews)
+            ? rawUrl
+            : AppRoutes.adminReviews,
+      );
+      return;
+    }
+
+    // 2. Cash Monitor alerts (accessible to both ADMINISTRATOR and SUPPORT)
     if (rawUrl.startsWith(AppRoutes.cashMonitor) ||
         subType.startsWith('ADMIN_WORKER_') ||
         subType == 'ADMIN_CASH_DISPUTE') {
@@ -538,7 +690,7 @@ class NotificationService {
       return;
     }
 
-    // 2. Chat messages (preserve partnerId so typing/presence/read-receipts work)
+    // 3. Chat messages
     if (sessionId != null && sessionId.isNotEmpty) {
       final path = (partnerId != null && partnerId.isNotEmpty)
           ? '${AppRoutes.chatDetail}/$sessionId/$partnerId'
@@ -547,33 +699,41 @@ class NotificationService {
       return;
     }
 
-    // 3. Finance / T-Bank payouts & refunds
+    // 4. Finance / T-Bank payouts & refunds (Super Admin only)
     if (type.contains('PAYOUT') ||
         type.contains('PAYMENT') ||
         type.contains('REFUND')) {
-      context.push(AppRoutes.finance);
-      return;
-    }
-
-    // 4. Direct internal URL fallback (use context.go for shell-branch tabs)
-    if (rawUrl.startsWith('/') && !rawUrl.startsWith('//') && rawUrl != '/') {
-      final parsedUri = Uri.tryParse(rawUrl);
-      final path = parsedUri?.path ?? rawUrl;
-      if (_shellBranchPaths.contains(path)) {
-        context.go(rawUrl);
+      if (_ref.read(isSuperAdminProvider)) {
+        context.push(AppRoutes.finance);
       } else {
-        context.push(rawUrl);
+        context.push(AppRoutes.notifications);
       }
       return;
     }
 
-    // 5. Entity fallbacks
+    // 5. Direct entity IDs (prioritized over generic rawUrl to prevent path mismatches)
     if (workerId != null && workerId.isNotEmpty) {
       context.push('${AppRoutes.workerDetail}/$workerId');
       return;
     }
     if (jobId != null && jobId.isNotEmpty) {
       context.push('${AppRoutes.jobDetail}/$jobId');
+      return;
+    }
+
+    // 6. Direct internal URL fallback (shell-branch & RBAC safe)
+    if (rawUrl.startsWith('/') && !rawUrl.startsWith('//') && rawUrl != '/') {
+      final parsedUri = Uri.tryParse(rawUrl);
+      final path = parsedUri?.path ?? rawUrl;
+      if (!_canAccessPath(path)) {
+        context.push(AppRoutes.notifications);
+        return;
+      }
+      if (_shellBranchPaths.contains(path)) {
+        context.go(rawUrl);
+      } else {
+        context.push(rawUrl);
+      }
       return;
     }
 
