@@ -13,6 +13,7 @@ import '../../../shared/widgets/global_error_widget.dart';
 import '../../chat/data/chat_repository.dart';
 import '../providers/customer_detail_provider.dart';
 import '../providers/customers_list_provider.dart';
+import '../../users/presentation/widgets/user_devices_bottom_sheet.dart';
 
 class _StartChatButton extends ConsumerStatefulWidget {
   final String customerId;
@@ -255,6 +256,10 @@ class _CustomerDetailScreenState extends ConsumerState<CustomerDetailScreen> {
   @override
   Widget build(BuildContext context) {
     final detailAsync = ref.watch(customerDetailProvider(widget.customerId));
+    final loadedName = detailAsync.asData?.value.name.trim();
+    final customerName = (loadedName != null && loadedName.isNotEmpty)
+        ? loadedName
+        : 'Клиент';
 
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
@@ -284,8 +289,22 @@ class _CustomerDetailScreenState extends ConsumerState<CustomerDetailScreen> {
             onPressed: () =>
                 ref.invalidate(customerDetailProvider(widget.customerId)),
           ),
+          IconButton(
+            icon: const Icon(
+              Icons.devices_rounded,
+              size: 20,
+              color: Color(0xFF0F172A),
+            ),
+            tooltip: 'Устройства и входы',
+            onPressed: () => showUserDevicesBottomSheet(
+              context,
+              userId: widget.customerId,
+              userName: customerName,
+            ),
+          ),
         ],
       ),
+
       body: detailAsync.when(
         loading: () => const Center(
           child: CircularProgressIndicator(color: Color(0xFF0F172A)),

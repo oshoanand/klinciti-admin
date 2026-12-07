@@ -40,28 +40,29 @@
         android:name="${applicationName}"
         android:icon="@mipmap/launcher_icon"
         android:allowBackup="false"
-        android:usesCleartextTraffic="false">
+        android:fullBackupContent="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:usesCleartextTraffic="false"
+        android:networkSecurityConfig="@xml/network_security_config">
 
         <!-- ============================================================== -->
         <!-- FIREBASE CLOUD MESSAGING CONFIGURATION                         -->
         <!-- ============================================================== -->
 
 
-<!-- Default FCM Push Notification Icon, Tint Color & Channel -->
-    <meta-data
-        android:name="com.google.firebase.messaging.default_notification_icon"
-        android:resource="@drawable/ic_stat_klinciti" />
+        <!-- Default FCM Push Notification Icon, Tint Color & Channel -->
+        <meta-data
+         android:name="com.google.firebase.messaging.default_notification_icon"
+         android:resource="@drawable/ic_stat_klinciti" />
 
-    <meta-data
-        android:name="com.google.firebase.messaging.default_notification_color"
-        android:resource="@color/notification_accent" />
+        <meta-data
+         android:name="com.google.firebase.messaging.default_notification_color"
+         android:resource="@color/notification_accent" />
 
-    <meta-data
-        android:name="com.google.firebase.messaging.default_notification_channel_id"
-        android:value="klinciti_high_priority" />
-
-
-
+        <meta-data
+         android:name="com.google.firebase.messaging.default_notification_channel_id"
+         android:value="klinciti_high_priority" />
+         
         <activity
             android:name=".MainActivity"
             android:exported="true"

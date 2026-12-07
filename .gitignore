@@ -50,3 +50,8 @@ app.*.map.json
 .clinerules
 .env.dev.json
 .vscode/launch.json
+
+android/key.properties
+**/*.jks
+**/*.keystore
+build/symbols/

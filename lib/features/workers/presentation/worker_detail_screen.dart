@@ -12,6 +12,7 @@ import '../../../core/router/route_names.dart';
 import '../../chat/data/chat_repository.dart';
 import '../data/worker_model.dart';
 import '../providers/workers_provider.dart';
+import '../../users/presentation/widgets/user_devices_bottom_sheet.dart';
 
 class _KycDocItem {
   final String title;
@@ -331,6 +332,11 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
   Widget build(BuildContext context) {
     final workerAsync = ref.watch(workerDetailProvider(widget.workerId));
     final currentWorker = workerAsync.valueOrNull;
+    // Swap `.name` for `.fullName` if your Worker detail model uses a different getter
+    final loadedName = currentWorker?.name.trim();
+    final workerName = (loadedName != null && loadedName.isNotEmpty)
+        ? loadedName
+        : 'Исполнитель';
 
     return Scaffold(
       backgroundColor: const Color(0xFFF8FAFC),
@@ -355,9 +361,26 @@ class _WorkerDetailScreenState extends ConsumerState<WorkerDetailScreen> {
         elevation: 0,
         actions: [
           IconButton(
-            icon: const Icon(LucideIcons.refresh_cw, size: 18),
+            icon: const Icon(
+              LucideIcons.refresh_cw,
+              size: 18,
+              color: Color(0xFF0F172A),
+            ),
             tooltip: 'Обновить',
             onPressed: _safeRefresh,
+          ),
+          IconButton(
+            icon: const Icon(
+              Icons.devices_rounded,
+              size: 20,
+              color: Color(0xFF0F172A),
+            ),
+            tooltip: 'Устройства и входы',
+            onPressed: () => showUserDevicesBottomSheet(
+              context,
+              userId: widget.workerId,
+              userName: workerName,
+            ),
           ),
           if (currentWorker != null && currentWorker.authStatus == 'ACTIVE')
             IconButton(
