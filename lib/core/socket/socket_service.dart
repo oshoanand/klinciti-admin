@@ -3,7 +3,6 @@ import 'dart:developer';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
-import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:socket_io_client/socket_io_client.dart' as io;
 
 import '../network/api_client.dart';
@@ -11,8 +10,8 @@ import '../network/api_client.dart';
 typedef SocketEventCallback = void Function(dynamic data);
 
 final socketServiceProvider = Provider<SocketService>((ref) {
-  final storage = ref.watch(secureStorageProvider);
-  final service = SocketService(storage);
+  final apiClient = ref.watch(apiClientProvider);
+  final service = SocketService(apiClient);
   ref.onDispose(service.dispose);
   return service;
 });
@@ -21,10 +20,15 @@ class SocketService {
   static const String _envSocketUrl = String.fromEnvironment('SOCKET_URL');
   static const Set<String> _ephemeralEvents = {'typing', 'stop_typing'};
 
-  io.Socket? _socket;
-  final FlutterSecureStorage _storage;
+  static final RegExp _authErrorPattern = RegExp(
+    r'\b(401|403|unauthorized|forbidden|jwt|app_context_mismatch|account_deleted|invalid token|token expired)\b',
+    caseSensitive: false,
+  );
 
-  SocketService(this._storage);
+  final ApiClient _apiClient;
+  io.Socket? _socket;
+
+  SocketService(this._apiClient);
 
   // Persistent listener registry so long-lived services (e.g. NotificationService)
   // automatically reattach after disconnect/reconnect or account switches.
@@ -32,17 +36,21 @@ class SocketService {
 
   final StreamController<bool> _connectionController =
       StreamController<bool>.broadcast();
+  final StreamController<void> _authRejectedController =
+      StreamController<void>.broadcast();
 
   String? _currentUserId;
   String? _activeToken;
   String _activeRole = 'ADMINISTRATOR';
   bool _isConnecting = false;
   bool _isDisposed = false;
+  bool? _lastEmittedConnected;
   int _connectionEpoch = 0;
 
   bool get isConnected => _socket?.connected ?? false;
   String? get currentUserId => _currentUserId;
   Stream<bool> get connectionStream => _connectionController.stream;
+  Stream<void> get onAuthRejectedStream => _authRejectedController.stream;
 
   void _debugLog(String message) {
     if (kDebugMode) {
@@ -84,37 +92,31 @@ class SocketService {
     return '${uri.scheme}://${uri.authority}';
   }
 
-  Future<String?> _readToken() async {
-    try {
-      return await _storage.read(key: StorageKeys.jwtToken);
-    } catch (e) {
-      _debugLog('⚠️ Failed to read JWT from secure storage: $e');
-      return null;
-    }
-  }
-
   bool _isAuthRejection(dynamic err) {
-    final msg = err?.toString().toLowerCase() ?? '';
-    return msg.contains('401') ||
-        msg.contains('403') ||
-        msg.contains('unauthorized') ||
-        msg.contains('forbidden') ||
-        msg.contains('appcontext') ||
-        msg.contains('activerole') ||
-        msg.contains('jwt') ||
-        msg.contains('invalid token') ||
-        msg.contains('expired');
+    if (err is Map) {
+      final code = err['code']?.toString() ?? '';
+      final message = err['message']?.toString() ?? '';
+      return _authErrorPattern.hasMatch('$code $message');
+    }
+    return _authErrorPattern.hasMatch(err?.toString() ?? '');
   }
 
-  Future<void> connect(String userId, {String role = 'ADMINISTRATOR'}) async {
+  Future<void> connect(
+    String userId, {
+    String role = 'ADMINISTRATOR',
+    String? tokenOverride,
+  }) async {
     final trimmedUserId = userId.trim();
     final normalizedRole = role.trim().isEmpty
         ? 'ADMINISTRATOR'
         : role.trim().toUpperCase();
     if (_isDisposed || trimmedUserId.isEmpty) return;
 
-    final token = (await _readToken())?.trim();
-    if (_isDisposed) return;
+    // Capture epoch before async token lookup to prevent post-logout zombie connects
+    final int startEpoch = _connectionEpoch;
+    final token = (tokenOverride ?? await _apiClient.getToken())?.trim();
+
+    if (_isDisposed || startEpoch != _connectionEpoch) return;
 
     if (token == null || token.isEmpty) {
       _debugLog('⚠️ Skipping socket connect: missing JWT token');
@@ -122,7 +124,7 @@ class SocketService {
       return;
     }
 
-    // Already connected (or connecting) for this exact user, role, and JWT
+    // Already connected (or handshaking) for this exact user, role, and JWT
     if (_currentUserId == trimmedUserId &&
         _activeToken == token &&
         _activeRole == normalizedRole &&
@@ -145,6 +147,7 @@ class SocketService {
       final socketUrl = _resolveSocketUrl();
       if (socketUrl == null || _isDisposed || epoch != _connectionEpoch) {
         if (epoch == _connectionEpoch) {
+          _isConnecting = false;
           _currentUserId = null;
           _activeToken = null;
           _emitConnectionState(false);
@@ -179,6 +182,7 @@ class SocketService {
 
       socket.onConnect((_) {
         if (epoch != _connectionEpoch) return;
+        _isConnecting = false;
         _debugLog(
           '✅ Socket Connected to $socketUrl (ID: ${socket.id}, role: $_activeRole)',
         );
@@ -193,16 +197,16 @@ class SocketService {
 
       socket.onReconnect((attempt) {
         if (epoch != _connectionEpoch) return;
+        _isConnecting = false;
         _debugLog('🔄 Socket Reconnected after $attempt attempts');
         _emitConnectionState(true);
       });
 
-      socket.onReconnectAttempt((_) async {
-        if (_isDisposed || epoch != _connectionEpoch) return;
-
-        final freshToken = (await _readToken())?.trim();
+      // Synchronous token refresh from ApiClient cache before reconnect handshake leaves client
+      socket.onReconnectAttempt((_) {
         if (_isDisposed || epoch != _connectionEpoch || _socket == null) return;
 
+        final freshToken = _apiClient.cachedToken?.trim() ?? _activeToken;
         if (freshToken == null ||
             freshToken.isEmpty ||
             _currentUserId == null) {
@@ -225,7 +229,11 @@ class SocketService {
 
         if (_isAuthRejection(err)) {
           _debugLog('🛑 Stopping socket reconnect after auth rejection');
+          _isConnecting = false;
           disconnect();
+          if (!_isDisposed && !_authRejectedController.isClosed) {
+            _authRejectedController.add(null);
+          }
         }
       });
 
@@ -240,10 +248,11 @@ class SocketService {
       });
 
       socket.connect();
-    } finally {
+    } catch (_) {
       if (epoch == _connectionEpoch) {
         _isConnecting = false;
       }
+      rethrow;
     }
   }
 
@@ -285,7 +294,7 @@ class SocketService {
   void emit(String event, dynamic data) {
     if (_socket != null && _socket!.connected) {
       _socket!.emit(event, data);
-    } else if (_socket != null) {
+    } else if (_socket != null && _currentUserId != null) {
       if (_ephemeralEvents.contains(event)) return;
       _debugLog('⏳ Queuing "$event" while socket reconnects');
       _socket!.emit(event, data);
@@ -314,9 +323,10 @@ class SocketService {
   }
 
   void _emitConnectionState(bool connected) {
-    if (!_isDisposed && !_connectionController.isClosed) {
-      _connectionController.add(connected);
-    }
+    if (_isDisposed || _connectionController.isClosed) return;
+    if (_lastEmittedConnected == connected) return;
+    _lastEmittedConnected = connected;
+    _connectionController.add(connected);
   }
 
   void dispose() {
@@ -329,5 +339,6 @@ class SocketService {
     _currentUserId = null;
     _activeToken = null;
     _connectionController.close();
+    _authRejectedController.close();
   }
 }

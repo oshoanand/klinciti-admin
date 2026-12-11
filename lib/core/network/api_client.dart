@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:dio/dio.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -23,16 +25,10 @@ final secureStorageProvider = Provider<FlutterSecureStorage>((ref) {
   );
 });
 
-/// Callback hook for syncing Riverpod auth state on 401 / 403 context mismatch
-final onUnauthorizedProvider = StateProvider<VoidCallback?>((ref) => null);
-
 /// Provider for the ApiClient
 final apiClientProvider = Provider<ApiClient>((ref) {
   final storage = ref.watch(secureStorageProvider);
-  final client = ApiClient(
-    storage,
-    onUnauthorized: () => ref.read(onUnauthorizedProvider)?.call(),
-  );
+  final client = ApiClient(storage);
   ref.onDispose(client.dispose);
   return client;
 });
@@ -61,7 +57,17 @@ class ApiClient {
   final VoidCallback? onUnauthorized;
   final Uri _baseUri;
 
-  bool _isHandlingUnauthorized = false;
+  final StreamController<void> _unauthorizedController =
+      StreamController<void>.broadcast();
+
+  String? _cachedToken;
+  bool _tokenLoaded = false;
+  Future<void>? _logoutInFlight;
+
+  Stream<void> get onUnauthorizedStream => _unauthorizedController.stream;
+
+  /// Synchronous access to the last loaded JWT (used by SocketService reconnects).
+  String? get cachedToken => _cachedToken;
 
   ApiClient(this.storage, {this.onUnauthorized})
     : _baseUri = Uri.parse(baseUrl),
@@ -90,14 +96,19 @@ class ApiClient {
           final isOurBackend = _isBackendUri(options.uri);
 
           if (isOurBackend) {
-            // Apply JSON Content-Type only to Fastify requests
+            // Apply JSON Content-Type only to Fastify requests with a non-FormData body
             if (options.data == null || options.data is FormData) {
               options.contentType = null;
               options.headers.removeWhere(
                 (k, _) => k.toLowerCase() == Headers.contentTypeHeader,
               );
             } else {
-              options.contentType ??= Headers.jsonContentType;
+              final hasContentType = options.headers.keys.any(
+                (k) => k.toLowerCase() == Headers.contentTypeHeader,
+              );
+              if (!hasContentType && options.contentType == null) {
+                options.contentType = Headers.jsonContentType;
+              }
             }
 
             options.headers['X-App-Context'] = kAppContext;
@@ -118,13 +129,14 @@ class ApiClient {
         },
 
         // ==========================================
-        // 2. DEBOUNCED 401 & 403 SESSION INVALIDATION
+        // 2. RACE-SAFE 401 & 403 SESSION INVALIDATION
         // ==========================================
         onError: (DioException error, handler) async {
           final isOurBackend = _isBackendUri(error.requestOptions.uri);
           final statusCode = error.response?.statusCode;
-          final hadAuthHeader = error.requestOptions.headers.keys.any(
-            (k) => k.toLowerCase() == 'authorization',
+          final failedAuthHeader = _findHeaderIgnoreCase(
+            error.requestOptions.headers,
+            'authorization',
           );
 
           final responseData = error.response?.data;
@@ -134,21 +146,21 @@ class ApiClient {
 
           final shouldForceLogout =
               isOurBackend &&
-              hadAuthHeader &&
+              failedAuthHeader != null &&
               (statusCode == 401 ||
                   (statusCode == 403 &&
                       (errorCode == ApiException.appContextMismatchCode ||
                           errorCode == ApiException.accountDeletedCode)));
 
-          if (shouldForceLogout && !_isHandlingUnauthorized) {
-            _isHandlingUnauthorized = true;
-            try {
-              await clearSession();
-              onUnauthorized?.call();
-            } finally {
-              Future.delayed(const Duration(seconds: 1), () {
-                _isHandlingUnauthorized = false;
-              });
+          if (shouldForceLogout) {
+            final currentToken = await getToken();
+            final isCurrentSessionToken =
+                currentToken != null &&
+                currentToken.isNotEmpty &&
+                failedAuthHeader == 'Bearer $currentToken';
+
+            if (isCurrentSessionToken) {
+              await _triggerUnauthorizedOnce();
             }
           }
 
@@ -166,9 +178,41 @@ class ApiClient {
           responseHeader: false,
           responseBody: true,
           error: true,
+          logPrint: (object) {
+            final text = object.toString();
+            if (text.toLowerCase().contains('authorization:')) {
+              debugPrint('Authorization: Bearer ***');
+            } else {
+              debugPrint(text);
+            }
+          },
         ),
       );
     }
+  }
+
+  Future<void> _triggerUnauthorizedOnce() {
+    return _logoutInFlight ??= () async {
+      try {
+        await clearSession();
+        if (!_unauthorizedController.isClosed) {
+          _unauthorizedController.add(null);
+        }
+        onUnauthorized?.call();
+      } finally {
+        _logoutInFlight = null;
+      }
+    }();
+  }
+
+  String? _findHeaderIgnoreCase(Map<String, dynamic> headers, String key) {
+    final target = key.toLowerCase();
+    for (final entry in headers.entries) {
+      if (entry.key.toLowerCase() == target) {
+        return entry.value?.toString();
+      }
+    }
+    return null;
   }
 
   bool _isBackendUri(Uri uri) {
@@ -178,18 +222,27 @@ class ApiClient {
   }
 
   Future<String?> getToken() async {
+    if (_tokenLoaded) return _cachedToken;
     try {
-      return await storage.read(key: StorageKeys.jwtToken);
+      final token = (await storage.read(key: StorageKeys.jwtToken))?.trim();
+      _cachedToken = (token != null && token.isNotEmpty) ? token : null;
+      _tokenLoaded = true;
+      return _cachedToken;
     } catch (_) {
       return null;
     }
   }
 
   Future<void> saveToken(String token) async {
-    await storage.write(key: StorageKeys.jwtToken, value: token);
+    final trimmed = token.trim();
+    _cachedToken = trimmed.isNotEmpty ? trimmed : null;
+    _tokenLoaded = true;
+    await storage.write(key: StorageKeys.jwtToken, value: trimmed);
   }
 
   Future<void> clearSession() async {
+    _cachedToken = null;
+    _tokenLoaded = true;
     try {
       await Future.wait([
         storage.delete(key: StorageKeys.jwtToken),
@@ -202,6 +255,9 @@ class ApiClient {
   }
 
   void dispose() {
+    if (!_unauthorizedController.isClosed) {
+      _unauthorizedController.close();
+    }
     dio.close();
   }
 }

@@ -3,7 +3,6 @@ import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../../core/router/app_router.dart';
 import '../../core/router/route_names.dart';
 import '../../core/utils/phone_formatter.dart';
 import '../../features/auth/providers/auth_provider.dart';
@@ -39,54 +38,87 @@ class ProfileDrawer extends ConsumerWidget {
     return 'Сотрудник';
   }
 
+  bool _isValidHttpUrl(String raw) {
+    final uri = Uri.tryParse(raw);
+    return uri != null &&
+        (uri.scheme == 'http' || uri.scheme == 'https') &&
+        uri.host.isNotEmpty;
+  }
+
+  void _closeDrawer(BuildContext context) {
+    Scaffold.maybeOf(context)?.closeDrawer();
+  }
+
   void _closeAndPush(BuildContext context, String location) {
     FocusManager.instance.primaryFocus?.unfocus();
     final router = GoRouter.of(context);
-    Navigator.of(context).pop();
+    _closeDrawer(context);
     router.push(location);
   }
 
   Future<void> _confirmAndLogout(BuildContext context, WidgetRef ref) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialogCtx) => AlertDialog(
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
-        title: const Text(
-          'Выйти из аккаунта?',
-          style: TextStyle(fontWeight: FontWeight.w700),
-        ),
-        content: const Text(
-          'Вы перестанете получать системные push-уведомления на это устройство до повторного входа.',
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(dialogCtx, false),
-            child: const Text('Отмена'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(
-              backgroundColor: const Color(0xFFDC2626),
-              foregroundColor: Colors.white,
-            ),
-            onPressed: () => Navigator.pop(dialogCtx, true),
-            child: const Text('Выйти'),
-          ),
-        ],
-      ),
-    );
-
-    if (confirmed != true || !context.mounted) return;
-
-    // Capture controller and root context before popping the drawer
     final authController = ref.read(authControllerProvider);
-    final navContext =
-        rootNavigatorKey.currentContext ??
-        Navigator.of(context, rootNavigator: true).context;
-    Navigator.of(context).pop();
 
-    if (navContext.mounted) {
-      await authController.logout(navContext);
-    }
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: true,
+      builder: (dialogCtx) {
+        var isLoggingOut = false;
+
+        return StatefulBuilder(
+          builder: (ctx, setDialogState) {
+            return PopScope(
+              canPop: !isLoggingOut,
+              child: AlertDialog(
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(20),
+                ),
+                title: const Text(
+                  'Выйти из аккаунта?',
+                  style: TextStyle(fontWeight: FontWeight.w700),
+                ),
+                content: const Text(
+                  'Вы перестанете получать системные push-уведомления на это устройство до повторного входа.',
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: isLoggingOut
+                        ? null
+                        : () => Navigator.of(ctx).pop(),
+                    child: const Text('Отмена'),
+                  ),
+                  FilledButton(
+                    style: FilledButton.styleFrom(
+                      backgroundColor: const Color(0xFFDC2626),
+                      foregroundColor: Colors.white,
+                    ),
+                    onPressed: isLoggingOut
+                        ? null
+                        : () async {
+                            setDialogState(() => isLoggingOut = true);
+                            await authController.logout();
+                            if (ctx.mounted) {
+                              Navigator.of(ctx).pop();
+                            }
+                          },
+                    child: isLoggingOut
+                        ? const SizedBox(
+                            width: 16,
+                            height: 16,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          )
+                        : const Text('Выйти'),
+                  ),
+                ],
+              ),
+            );
+          },
+        );
+      },
+    );
   }
 
   @override
@@ -108,7 +140,7 @@ class ProfileDrawer extends ConsumerWidget {
     final String avatarUrl = (user?['image'] ?? user?['photo'] ?? '')
         .toString()
         .trim();
-    final bool hasAvatar = avatarUrl.isNotEmpty;
+    final bool hasAvatar = _isValidHttpUrl(avatarUrl);
 
     final String name = _extractDisplayName(user, role);
     final String? mobile = user?['mobile']?.toString().trim();
@@ -173,7 +205,7 @@ class ProfileDrawer extends ConsumerWidget {
         subtitle: 'Личные настройки и данные',
         onTap: () => _closeAndPush(context, AppRoutes.profileEdit),
       ),
-      if (isAdmin)
+      if (isAdmin) ...[
         _MenuItem(
           icon: LucideIcons.layout_list,
           iconColor: const Color(0xFF4F46E5),
@@ -181,13 +213,14 @@ class ProfileDrawer extends ConsumerWidget {
           subtitle: 'Управление услугами',
           onTap: () => _closeAndPush(context, AppRoutes.categories),
         ),
-      _MenuItem(
-        icon: LucideIcons.users,
-        iconColor: const Color(0xFF0284C7),
-        title: 'Сотрудники',
-        subtitle: 'Управление админами и поддержкой',
-        onTap: () => _closeAndPush(context, AppRoutes.staffList),
-      ),
+        _MenuItem(
+          icon: LucideIcons.users,
+          iconColor: const Color(0xFF0284C7),
+          title: 'Сотрудники',
+          subtitle: 'Управление админами и поддержкой',
+          onTap: () => _closeAndPush(context, AppRoutes.staffList),
+        ),
+      ],
     ];
 
     return Drawer(
@@ -219,7 +252,6 @@ class ProfileDrawer extends ConsumerWidget {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  // Compact colored top bar with close button only
                   Row(
                     mainAxisAlignment: MainAxisAlignment.end,
                     children: [
@@ -228,7 +260,7 @@ class ProfileDrawer extends ConsumerWidget {
                         shape: const CircleBorder(),
                         child: InkWell(
                           customBorder: const CircleBorder(),
-                          onTap: () => Navigator.of(context).pop(),
+                          onTap: () => _closeDrawer(context),
                           child: const Padding(
                             padding: EdgeInsets.all(7),
                             child: Icon(
@@ -241,7 +273,6 @@ class ProfileDrawer extends ConsumerWidget {
                       ),
                     ],
                   ),
-
                   if (isAuthenticated) ...[
                     const SizedBox(height: 6),
                     Row(
@@ -264,10 +295,9 @@ class ProfileDrawer extends ConsumerWidget {
                               child: hasAvatar
                                   ? Image.network(
                                       avatarUrl,
-                                      width: 80,
-                                      height: 80,
-                                      cacheWidth: 180,
-                                      cacheHeight: 180,
+                                      width: 54,
+                                      height: 54,
+                                      cacheWidth: 162,
                                       fit: BoxFit.cover,
                                       errorBuilder: (_, __, ___) => const Icon(
                                         LucideIcons.user,

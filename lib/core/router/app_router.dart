@@ -1,11 +1,8 @@
-import 'dart:async';
-
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
-import '../network/api_client.dart';
 import 'route_names.dart';
 
 // --- Layout ---
@@ -51,13 +48,27 @@ import '../../features/cash_control/presentation/admin_cash_monitor_screen.dart'
 import '../../features/cash_control/presentation/admin_cash_settings_screen.dart';
 import '../../features/finance/presentation/finance_screen.dart';
 
-// --- Review  ---
+// --- Reviews ---
 import '../../features/reviews/presentation/admin_reviews_screen.dart';
 
+// --- Cleaning Packages & Rosters ---
+import '../../features/cleaning_packages/data/admin_cleaning_models.dart';
+import '../../features/cleaning_packages/presentation/admin_cleaning_control_screen.dart';
+import '../../features/cleaning_packages/presentation/admin_cleaning_package_wizard_screen.dart';
+
 // ==========================================
-// 1. GLOBAL NAVIGATOR KEY
+// 1. GLOBAL NAVIGATOR KEY & ROUTE CONSTANTS
 // ==========================================
 final GlobalKey<NavigatorState> rootNavigatorKey = GlobalKey<NavigatorState>();
+
+final RegExp _uuidRegex = RegExp(
+  r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$',
+);
+
+bool _isValidUuid(String? raw) {
+  if (raw == null) return false;
+  return _uuidRegex.hasMatch(raw.trim());
+}
 
 const _publicAuthRoutes = <String>{
   AppRoutes.login,
@@ -66,17 +77,51 @@ const _publicAuthRoutes = <String>{
   '/reset-password',
 };
 
+const _privilegedAdminRoles = <String>{'ADMINISTRATOR', 'SUPER_ADMIN'};
+
 const _adminOnlyPrefixes = <String>[
   AppRoutes.cashSettings,
   AppRoutes.finance,
   AppRoutes.staffList,
   AppRoutes.staffCreate,
+  AppRoutes.staffEdit,
   AppRoutes.staffDetail,
+  AppRoutes.cleaningPackageCreate,
+  AppRoutes.cleaningPackageEdit,
   '/admin/broadcast',
 ];
 
-bool _matchesRoutePrefix(String location, String prefix) {
-  return location == prefix || location.startsWith('$prefix/');
+bool _matchesRoutePrefix(String path, String prefix) {
+  return path == prefix || path.startsWith('$prefix/');
+}
+
+bool _isPrivilegedRole(String rawRole) {
+  return _privilegedAdminRoles.contains(rawRole.trim().toUpperCase());
+}
+
+String? _sanitizeReturnPath(
+  String? rawFrom, {
+  required bool isPrivilegedAdmin,
+}) {
+  if (rawFrom == null || rawFrom.isEmpty) return null;
+  if (!rawFrom.startsWith('/') || rawFrom.startsWith('//')) return null;
+
+  final parsed = Uri.tryParse(rawFrom);
+  if (parsed == null || parsed.hasScheme || parsed.hasAuthority) return null;
+
+  final path = parsed.path;
+  if (path.isEmpty ||
+      _publicAuthRoutes.any((r) => _matchesRoutePrefix(path, r)) ||
+      _matchesRoutePrefix(path, AppRoutes.profileDummy)) {
+    return null;
+  }
+
+  if (!isPrivilegedAdmin &&
+      _adminOnlyPrefixes.any((prefix) => _matchesRoutePrefix(path, prefix))) {
+    return null;
+  }
+
+  return rawFrom;
 }
 
 OtpContext _parseOtpContext(String? raw) {
@@ -138,11 +183,8 @@ class _AdminRouterRefreshNotifier extends ChangeNotifier {
 final routerProvider = Provider<GoRouter>((ref) {
   final refreshNotifier = _AdminRouterRefreshNotifier(ref);
 
-  Future.microtask(() {
-    ref.read(onUnauthorizedProvider.notifier).state = () {
-      unawaited(ref.read(authControllerProvider).clearSession());
-    };
-  });
+  // Ensure auth controller subscriptions (HTTP 401 & Socket auth rejection) stay active
+  ref.watch(authControllerProvider);
 
   final router = GoRouter(
     navigatorKey: rootNavigatorKey,
@@ -150,10 +192,13 @@ final routerProvider = Provider<GoRouter>((ref) {
     refreshListenable: refreshNotifier,
 
     // ==========================================
-    // 2. GLOBAL REDIRECT LOGIC (Auth + RBAC + Deep-Link Preservation)
+    // 2. GLOBAL REDIRECT LOGIC (Auth + Fail-Closed RBAC + Safe Deep-Link Restore)
     // ==========================================
     redirect: (context, state) {
       final bool isAuth = ref.read(isAuthenticatedProvider);
+      final bool isPrivilegedAdmin = _isPrivilegedRole(
+        ref.read(currentAdminRoleProvider),
+      );
       final String location = state.matchedLocation;
       final String fullUri = state.uri.toString();
 
@@ -170,17 +215,13 @@ final routerProvider = Provider<GoRouter>((ref) {
         return AppRoutes.login;
       }
 
-      // Logged in on public auth screen -> restore preserved deep link or go Home
+      // Logged in on public auth screen -> restore validated deep link or go Home
       if (isAuth && isPublicAuthRoute) {
-        final from = state.uri.queryParameters['from'];
-        if (from != null &&
-            from.startsWith('/') &&
-            !from.startsWith('//') &&
-            !_publicAuthRoutes.any((r) => _matchesRoutePrefix(from, r)) &&
-            !_matchesRoutePrefix(from, AppRoutes.profileDummy)) {
-          return from;
-        }
-        return AppRoutes.home;
+        final safeFrom = _sanitizeReturnPath(
+          state.uri.queryParameters['from'],
+          isPrivilegedAdmin: isPrivilegedAdmin,
+        );
+        return safeFrom ?? AppRoutes.home;
       }
 
       // Root, dummy drawer branch & legacy dashboard aliases
@@ -190,15 +231,18 @@ final routerProvider = Provider<GoRouter>((ref) {
         return isAuth ? AppRoutes.home : AppRoutes.login;
       }
 
-      // Guard ADMINISTRATOR/SUPER_ADMIN-only routes from SUPPORT accounts
-      if (isAuth) {
-        final role = ref.read(currentAdminRoleProvider);
-        if (role == 'SUPPORT' &&
-            _adminOnlyPrefixes.any(
-              (prefix) => _matchesRoutePrefix(location, prefix),
-            )) {
-          return AppRoutes.home;
-        }
+      // Fail-closed allowlist: only ADMINISTRATOR / SUPER_ADMIN may enter privileged routes
+      if (isAuth &&
+          !isPrivilegedAdmin &&
+          _adminOnlyPrefixes.any(
+            (prefix) => _matchesRoutePrefix(location, prefix),
+          )) {
+        final isCleaningWriteRoute =
+            _matchesRoutePrefix(location, AppRoutes.cleaningPackageCreate) ||
+            _matchesRoutePrefix(location, AppRoutes.cleaningPackageEdit);
+        return isCleaningWriteRoute
+            ? AppRoutes.cleaningPackagesTabPath(openRosters: true)
+            : AppRoutes.home;
       }
 
       return null;
@@ -307,6 +351,89 @@ final routerProvider = Provider<GoRouter>((ref) {
         },
       ),
 
+      // --- Cleaning Packages CRUD & Live Roster SLA ---
+      GoRoute(
+        path: AppRoutes.cleaningPackages,
+        parentNavigatorKey: rootNavigatorKey,
+        builder: (context, state) {
+          final isPrivilegedAdmin = _isPrivilegedRole(
+            ref.read(currentAdminRoleProvider),
+          );
+          final requestedTab = state.uri.queryParameters['tab']
+              ?.trim()
+              .toLowerCase();
+          final rawOrderId = state.uri.queryParameters['orderId']?.trim();
+
+          final initialTab = (!isPrivilegedAdmin || requestedTab == 'rosters')
+              ? 1
+              : 0;
+
+          return AdminCleaningControlScreen(
+            initialTabIndex: initialTab,
+            initialOrderIdFilter: _isValidUuid(rawOrderId) ? rawOrderId : null,
+          );
+        },
+      ),
+      GoRoute(
+        path: AppRoutes.cleaningPackageCreate,
+        parentNavigatorKey: rootNavigatorKey,
+        builder: (context, state) {
+          final rawCatId = state.uri.queryParameters['categoryId']?.trim();
+          return AdminCleaningPackageWizardScreen(
+            fallbackCategoryId: _isValidUuid(rawCatId) ? rawCatId : null,
+          );
+        },
+      ),
+      GoRoute(
+        path: '${AppRoutes.cleaningPackageEdit}/:packageId',
+        parentNavigatorKey: rootNavigatorKey,
+        redirect: (context, state) {
+          final packageId = state.pathParameters['packageId'];
+          if (!_isValidUuid(packageId)) {
+            return AppRoutes.cleaningPackages;
+          }
+          return null;
+        },
+        builder: (context, state) {
+          final packageId = state.pathParameters['packageId']!.trim();
+          final extraPkg = state.extra is AdminCleaningPackageModel
+              ? state.extra as AdminCleaningPackageModel
+              : null;
+          final matchingExtra = (extraPkg != null && extraPkg.id == packageId)
+              ? extraPkg
+              : null;
+
+          return AdminCleaningPackageWizardScreen(
+            existing: matchingExtra,
+            packageId: packageId,
+          );
+        },
+      ),
+      GoRoute(
+        path: AppRoutes.cleaningRosters,
+        parentNavigatorKey: rootNavigatorKey,
+        builder: (context, state) =>
+            const AdminCleaningControlScreen(initialTabIndex: 1),
+      ),
+      GoRoute(
+        path: '${AppRoutes.cleaningRosters}/:orderId',
+        parentNavigatorKey: rootNavigatorKey,
+        redirect: (context, state) {
+          final orderId = state.pathParameters['orderId'];
+          if (!_isValidUuid(orderId)) {
+            return AppRoutes.cleaningPackagesTabPath(openRosters: true);
+          }
+          return null;
+        },
+        builder: (context, state) {
+          final orderId = state.pathParameters['orderId']!.trim();
+          return AdminCleaningControlScreen(
+            initialTabIndex: 1,
+            initialOrderIdFilter: orderId,
+          );
+        },
+      ),
+
       // --- Jobs List (Supports BOTH `/jobs/list?status=X` AND `/jobs/list/X`) ---
       GoRoute(
         path: AppRoutes.jobList,
@@ -384,7 +511,7 @@ final routerProvider = Provider<GoRouter>((ref) {
         builder: (context, state) => const NotificationsScreen(),
       ),
 
-      // --- Reviews
+      // --- Reviews ---
       GoRoute(
         path: AppRoutes.adminReviews,
         parentNavigatorKey: rootNavigatorKey,

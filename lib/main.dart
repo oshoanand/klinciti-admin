@@ -11,7 +11,6 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:overlay_support/overlay_support.dart';
 
 // Core Imports
-import 'core/network/api_client.dart';
 import 'core/notifications/notification_service.dart';
 import 'core/router/app_router.dart';
 import 'core/theme/app_theme.dart';
@@ -22,6 +21,12 @@ import 'shared/widgets/global_network_wrapper.dart';
 import 'features/auth/providers/auth_provider.dart';
 import 'firebase_options.dart';
 
+void _debugLog(String message, {StackTrace? stackTrace}) {
+  if (kDebugMode) {
+    log(message, stackTrace: stackTrace, name: 'Main');
+  }
+}
+
 Future<void> main() async {
   // 1. Ensure Flutter bindings are initialized before native/plugin calls
   WidgetsFlutterBinding.ensureInitialized();
@@ -29,66 +34,72 @@ Future<void> main() async {
   // 2. Capture uncaught framework & platform errors
   FlutterError.onError = (FlutterErrorDetails details) {
     FlutterError.presentError(details);
-    if (kDebugMode) {
-      log(
-        'FlutterError: ${details.exceptionAsString()}',
-        stackTrace: details.stack,
-        name: 'Main',
-      );
-    }
+    _debugLog(
+      'FlutterError: ${details.exceptionAsString()}',
+      stackTrace: details.stack,
+    );
   };
 
   PlatformDispatcher.instance.onError = (Object error, StackTrace stack) {
-    if (kDebugMode) {
-      log('Uncaught async error: $error', stackTrace: stack, name: 'Main');
-    }
+    _debugLog('Uncaught async error: $error', stackTrace: stack);
     return true;
   };
 
-  // 3. Initialize Firebase & register background FCM handler safely
-  try {
-    await Firebase.initializeApp(
-      options: DefaultFirebaseOptions.currentPlatform,
-    );
-    FirebaseMessaging.onBackgroundMessage(firebaseMessagingBackgroundHandler);
-  } catch (e) {
-    log('Firebase init failed: $e', name: 'Main');
-  }
+  // 3. Initialize Firebase & Russian Intl date formatting concurrently
+  var firebaseReady = false;
+  await Future.wait([
+    () async {
+      try {
+        await Firebase.initializeApp(
+          options: DefaultFirebaseOptions.currentPlatform,
+        );
+        FirebaseMessaging.onBackgroundMessage(
+          firebaseMessagingBackgroundHandler,
+        );
+        firebaseReady = true;
+      } catch (e, stack) {
+        _debugLog('Firebase init failed: $e', stackTrace: stack);
+      }
+    }(),
+    () async {
+      try {
+        await DateFormatter.initialize();
+      } catch (e, stack) {
+        _debugLog('DateFormatter init failed: $e', stackTrace: stack);
+      }
+    }(),
+  ]);
 
-  // 4. Initialize Russian locale date formatting (Intl)
-  try {
-    await DateFormatter.initialize();
-  } catch (e) {
-    log('DateFormatter init failed: $e', name: 'Main');
-  }
-
-  // 5. Create top-level ProviderContainer & bind global 401/403 session handler
+  // 4. Create top-level ProviderContainer & pre-load persisted admin/support auth state.
+  // Reading authControllerProvider also binds ApiClient 401/403 & Socket auth-rejection streams.
   final container = ProviderContainer();
-  container.read(onUnauthorizedProvider.notifier).state = () {
-    unawaited(container.read(authControllerProvider).clearSession());
-  };
-
-  // 6. Initialize local notification channels & socket listeners BEFORE auth connect
-  try {
-    await container.read(notificationServiceProvider).initialize();
-  } catch (e) {
-    log('NotificationService init failed: $e', name: 'Main');
-  }
-
-  // 7. Pre-load persisted admin/support auth state
   try {
     await container.read(authControllerProvider).checkInitialAuth();
-  } catch (e) {
-    log('Initial auth check failed: $e', name: 'Main');
+  } catch (e, stack) {
+    _debugLog('Initial auth check failed: $e', stackTrace: stack);
   }
 
-  // 8. Render UI
+  // 5. Render UI immediately (no cold-start login flash, no splash-screen permission block)
   runApp(
     UncontrolledProviderScope(
       container: container,
       child: const KlincitiAdminApp(),
     ),
   );
+
+  // 6. Initialize notifications, OS permission prompt & terminated-tap deep links post-frame
+  if (firebaseReady) {
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      unawaited(
+        container.read(notificationServiceProvider).initialize().catchError((
+          Object e,
+          StackTrace stack,
+        ) {
+          _debugLog('NotificationService init failed: $e', stackTrace: stack);
+        }),
+      );
+    });
+  }
 }
 
 class KlincitiAdminApp extends ConsumerWidget {

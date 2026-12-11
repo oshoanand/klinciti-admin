@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:dio/dio.dart';
 
 class ApiException implements Exception {
@@ -9,8 +11,21 @@ class ApiException implements Exception {
   final int? statusCode;
   final String? code;
   final int? retryAfter;
+  final bool isNetworkError;
+  final bool isCancelled;
 
-  ApiException(this.message, {this.statusCode, this.code, this.retryAfter});
+  const ApiException(
+    this.message, {
+    this.statusCode,
+    this.code,
+    this.retryAfter,
+    this.isNetworkError = false,
+    this.isCancelled = false,
+  });
+
+  bool get isUnauthorized => statusCode == 401;
+
+  bool get isRateLimited => statusCode == 429;
 
   bool get isAppContextMismatch =>
       statusCode == 403 && code == appContextMismatchCode;
@@ -24,24 +39,25 @@ class ApiException implements Exception {
 
     if (error is DioException) {
       final statusCode = error.response?.statusCode;
-      final rawData = error.response?.data;
+      final data = _tryParseMap(error.response?.data);
 
-      if (rawData is Map) {
-        final data = Map<String, dynamic>.from(rawData);
-        final code = data['code']?.toString().trim();
-        final retryAfter = data['retryAfter'] is num
-            ? (data['retryAfter'] as num).toInt()
-            : int.tryParse(data['retryAfter']?.toString() ?? '');
+      final rawCode = data?['code'];
+      final code = rawCode is String && rawCode.trim().isNotEmpty
+          ? rawCode.trim()
+          : null;
 
-        final extractedMessage = _extractServerMessage(data);
-        if (extractedMessage != null) {
-          return ApiException(
-            extractedMessage,
-            statusCode: statusCode,
-            code: (code != null && code.isNotEmpty) ? code : null,
-            retryAfter: retryAfter,
-          );
-        }
+      final retryAfter =
+          _parseInt(data?['retryAfter']) ??
+          _parseInt(error.response?.headers.value('retry-after'));
+
+      final serverMessage = data != null ? _extractServerMessage(data) : null;
+      if (serverMessage != null) {
+        return ApiException(
+          serverMessage,
+          statusCode: statusCode,
+          code: code,
+          retryAfter: retryAfter,
+        );
       }
 
       switch (error.type) {
@@ -52,44 +68,90 @@ class ApiException implements Exception {
           return ApiException(
             'Нет подключения к серверу. Проверьте интернет.',
             statusCode: statusCode,
+            code: code,
+            isNetworkError: true,
           );
         case DioExceptionType.cancel:
-          return ApiException('Запрос был отменен.', statusCode: statusCode);
+          return ApiException(
+            'Запрос был отменен.',
+            statusCode: statusCode,
+            code: code,
+            isCancelled: true,
+          );
         case DioExceptionType.badCertificate:
           return ApiException(
             'Ошибка защищенного соединения с сервером.',
             statusCode: statusCode,
+            code: code,
+            isNetworkError: true,
           );
         default:
           return ApiException(
-            'Упс! Что-то пошло не так. Повторите попытку позже.',
+            _fallbackMessageForStatus(statusCode),
             statusCode: statusCode,
+            code: code,
+            retryAfter: retryAfter,
           );
       }
     }
 
-    return ApiException('Упс! Что-то пошло не так. Повторите попытку позже.');
+    return const ApiException(
+      'Упс! Что-то пошло не так. Повторите попытку позже.',
+    );
+  }
+
+  static Map<String, dynamic>? _tryParseMap(dynamic rawData) {
+    if (rawData is Map) {
+      return Map<String, dynamic>.from(rawData);
+    }
+    if (rawData is String) {
+      final trimmed = rawData.trim();
+      if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+        try {
+          final decoded = jsonDecode(trimmed);
+          if (decoded is Map) {
+            return Map<String, dynamic>.from(decoded);
+          }
+        } catch (_) {}
+      }
+    }
+    return null;
+  }
+
+  static int? _parseInt(dynamic value) {
+    if (value is num) return value.toInt();
+    if (value is String) return int.tryParse(value.trim());
+    return null;
   }
 
   /// Handles both custom Fastify `{ error: "Русский текст" }` responses and
   /// built-in Fastify `{ statusCode, error: "Bad Request", message: "..." }` payloads.
   static String? _extractServerMessage(Map<String, dynamic> data) {
-    final errStr = data['error']?.toString().trim();
-    final msgStr = data['message']?.toString().trim();
+    final errStr = data['error'] is String
+        ? (data['error'] as String).trim()
+        : null;
+    final msgStr = data['message'] is String
+        ? (data['message'] as String).trim()
+        : null;
 
     const genericHttpErrors = {
-      'Bad Request',
-      'Unauthorized',
-      'Forbidden',
-      'Not Found',
-      'Conflict',
-      'Too Many Requests',
-      'Internal Server Error',
+      'bad request',
+      'unauthorized',
+      'forbidden',
+      'not found',
+      'conflict',
+      'payload too large',
+      'unprocessable entity',
+      'too many requests',
+      'internal server error',
+      'bad gateway',
+      'service unavailable',
+      'gateway timeout',
     };
 
     if (errStr != null &&
         errStr.isNotEmpty &&
-        !genericHttpErrors.contains(errStr)) {
+        !genericHttpErrors.contains(errStr.toLowerCase())) {
       return errStr;
     }
     if (msgStr != null && msgStr.isNotEmpty) {
@@ -99,6 +161,20 @@ class ApiException implements Exception {
       return errStr;
     }
     return null;
+  }
+
+  static String _fallbackMessageForStatus(int? statusCode) {
+    return switch (statusCode) {
+      401 => 'Сессия истекла. Войдите снова.',
+      403 => 'Недостаточно прав для выполнения действия.',
+      404 => 'Запрашиваемый ресурс не найден.',
+      429 => 'Слишком много запросов. Подождите немного и повторите.',
+      502 ||
+      503 ||
+      504 => 'Сервер временно недоступен. Повторите попытку позже.',
+      final s? when s >= 500 => 'Ошибка на сервере. Повторите попытку позже.',
+      _ => 'Упс! Что-то пошло не так. Повторите попытку позже.',
+    };
   }
 
   @override

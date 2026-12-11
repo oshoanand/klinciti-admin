@@ -1,60 +1,99 @@
 import 'dart:async';
 
 import 'package:dio/dio.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import 'api_client.dart';
 
-final networkMonitorProvider = StateNotifierProvider<NetworkMonitor, bool>((
-  ref,
-) {
-  return NetworkMonitor(ref.watch(apiClientProvider));
-});
+final networkMonitorProvider = NotifierProvider<NetworkMonitor, bool>(
+  NetworkMonitor.new,
+);
 
-// State: true = Online, false = Offline
-class NetworkMonitor extends StateNotifier<bool> {
-  final ApiClient _api;
+/// Network connection monitor state (true = Online, false = Offline)
+class NetworkMonitor extends Notifier<bool> {
+  late final Dio _pingDio;
+  late final AppLifecycleListener _lifecycleListener;
+  final CancelToken _cancelToken = CancelToken();
+
   Timer? _timer;
+  bool _isChecking = false;
+  bool _isDisposed = false;
 
-  NetworkMonitor(this._api) : super(true) {
-    _startMonitoring();
+  @override
+  bool build() {
+    _pingDio = Dio(
+      BaseOptions(
+        baseUrl: ApiClient.baseUrl,
+        connectTimeout: const Duration(seconds: 5),
+        receiveTimeout: const Duration(seconds: 5),
+      ),
+    );
+
+    _lifecycleListener = AppLifecycleListener(
+      onResume: _startMonitoring,
+      onPause: _stopMonitoring,
+      onHide: _stopMonitoring,
+    );
+
+    ref.onDispose(() {
+      _isDisposed = true;
+      _stopMonitoring();
+      _lifecycleListener.dispose();
+      if (!_cancelToken.isCancelled) {
+        _cancelToken.cancel('NetworkMonitor disposed');
+      }
+      _pingDio.close(force: true);
+    });
+
+    Future.microtask(_startMonitoring);
+    return true;
   }
 
   void _startMonitoring() {
-    // Ping immediately on startup
-    _checkConnection();
+    if (_isDisposed) return;
+    _stopMonitoring();
+    unawaited(_checkConnection());
+    _timer = Timer.periodic(
+      const Duration(seconds: 15),
+      (_) => unawaited(_checkConnection()),
+    );
+  }
 
-    // Ping every 15 seconds to ensure real connection to the backend
-    _timer = Timer.periodic(const Duration(seconds: 15), (_) {
-      _checkConnection();
-    });
+  void _stopMonitoring() {
+    _timer?.cancel();
+    _timer = null;
+  }
+
+  /// Explicitly trigger a network status check on-demand
+  Future<void> checkNow() => _checkConnection();
+
+  void _setOnline(bool online) {
+    if (_isDisposed || state == online) return;
+    state = online;
   }
 
   Future<void> _checkConnection() async {
-    try {
-      // Using a fast HEAD request to the root or health endpoint
-      // Update this path if your backend has a dedicated '/health' route
-      await _api.dio.head(
-        '/health',
-        options: Options(
-          receiveTimeout: const Duration(seconds: 5),
-          sendTimeout: const Duration(seconds: 5),
-        ),
-      );
-      if (!state) state = true; // Back online
-    } catch (e) {
-      // If connection times out or fails, we are offline
-      if (e is DioException &&
-          (e.type == DioExceptionType.connectionTimeout ||
-              e.type == DioExceptionType.connectionError)) {
-        if (state) state = false; // Went offline
-      }
-    }
-  }
+    if (_isChecking || _isDisposed) return;
+    _isChecking = true;
 
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
+    try {
+      // HEAD /health without JWT or auth interceptors
+      final response = await _pingDio.head<void>(
+        '/health',
+        cancelToken: _cancelToken,
+        options: Options(validateStatus: (status) => status != null),
+      );
+      final code = response.statusCode ?? 503;
+      // Treat 5xx gateway/upstream errors (e.g. Nginx 502/503/504) as offline
+      _setOnline(code < 500);
+    } on DioException catch (e) {
+      if (e.type == DioExceptionType.cancel) return;
+      _setOnline(false);
+    } catch (_) {
+      _setOnline(false);
+    } finally {
+      _isChecking = false;
+    }
   }
 }

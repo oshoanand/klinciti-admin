@@ -11,7 +11,17 @@ final authRepositoryProvider = Provider<AdminAuthRepository>((ref) {
 
 /// Typed response for `/auth/admin/login` and `/auth/verify-otp` in the Admin App.
 class AdminAuthSessionResult {
-  static const Set<String> allowedAdminRoles = {'ADMINISTRATOR', 'SUPPORT'};
+  static const List<String> rolePrecedence = [
+    'SUPER_ADMIN',
+    'ADMINISTRATOR',
+    'SUPPORT',
+  ];
+
+  static const Set<String> allowedAdminRoles = {
+    'SUPER_ADMIN',
+    'ADMINISTRATOR',
+    'SUPPORT',
+  };
 
   final String? token;
   final String activeRole;
@@ -36,17 +46,35 @@ class AdminAuthSessionResult {
   bool get isAuthenticated =>
       !needsVerification && token != null && token!.isNotEmpty;
 
-  bool get hasAllowedAdminRole {
-    if (allowedAdminRoles.contains(activeRole)) return true;
-    return roles.any(allowedAdminRoles.contains);
-  }
+  bool get hasAllowedAdminRole => effectiveAdminRole.isNotEmpty;
 
-  String get effectiveAdminRole {
-    if (allowedAdminRoles.contains(activeRole)) return activeRole;
-    for (final r in roles) {
-      if (allowedAdminRoles.contains(r)) return r;
+  String get effectiveAdminRole =>
+      resolveEffectiveAdminRole(activeRole: activeRole, roles: roles) ?? '';
+
+  /// Resolves the highest-privilege allowed admin role from `activeRole` or `roles`.
+  static String? resolveEffectiveAdminRole({
+    String? activeRole,
+    Iterable<dynamic>? roles,
+  }) {
+    final normalizedActive = activeRole?.trim().toUpperCase() ?? '';
+    if (allowedAdminRoles.contains(normalizedActive)) {
+      return normalizedActive;
     }
-    return '';
+
+    if (roles != null) {
+      final normalizedRoles = roles
+          .map((e) => e?.toString().trim().toUpperCase() ?? '')
+          .where((e) => e.isNotEmpty)
+          .toSet();
+
+      for (final candidate in rolePrecedence) {
+        if (normalizedRoles.contains(candidate)) {
+          return candidate;
+        }
+      }
+    }
+
+    return null;
   }
 
   /// Normalized user map ready for `currentUserProvider` & secure storage.
@@ -67,6 +95,30 @@ class AdminAuthSessionResult {
     };
   }
 
+  static String? _firstNonEmpty(List<dynamic> values) {
+    for (final value in values) {
+      final str = value?.toString().trim();
+      if (str != null && str.isNotEmpty) {
+        return str;
+      }
+    }
+    return null;
+  }
+
+  static List<String> _parseRoles(dynamic primary, dynamic fallback) {
+    List<String> extract(dynamic source) {
+      if (source is! List) return const [];
+      return source
+          .map((e) => e?.toString().trim().toUpperCase() ?? '')
+          .where((e) => e.isNotEmpty)
+          .toList();
+    }
+
+    final primaryRoles = extract(primary);
+    if (primaryRoles.isNotEmpty) return primaryRoles;
+    return extract(fallback);
+  }
+
   factory AdminAuthSessionResult.fromJson(JsonMap rawJson) {
     final json = rawJson['data'] is Map
         ? JsonMap.from(rawJson['data'] as Map)
@@ -76,22 +128,16 @@ class AdminAuthSessionResult {
         ? JsonMap.from(json['user'] as Map)
         : null;
 
-    final rawRoles = userMap?['roles'] ?? json['roles'];
-    final parsedRoles = rawRoles is List
-        ? rawRoles
-              .map((e) => e?.toString().trim().toUpperCase() ?? '')
-              .where((e) => e.isNotEmpty)
-              .toList()
-        : <String>[];
+    final parsedRoles = _parseRoles(userMap?['roles'], json['roles']);
 
     final activeRole =
-        (json['activeRole'] ??
-                userMap?['activeRole'] ??
-                userMap?['role'] ??
-                json['role'] ??
+        (_firstNonEmpty([
+                  json['activeRole'],
+                  userMap?['activeRole'],
+                  userMap?['role'],
+                  json['role'],
+                ]) ??
                 '')
-            .toString()
-            .trim()
             .toUpperCase();
 
     final needsVerification =
@@ -100,17 +146,15 @@ class AdminAuthSessionResult {
         userMap?['needsVerification'] == true;
 
     return AdminAuthSessionResult(
-      token: (json['accessToken'] ?? json['token'])?.toString().trim(),
+      token: _firstNonEmpty([json['accessToken'], json['token']]),
       activeRole: activeRole,
       roles: parsedRoles.isNotEmpty
           ? parsedRoles
           : (activeRole.isNotEmpty ? <String>[activeRole] : const []),
       needsVerification: needsVerification,
-      verificationMethod: json['method']?.toString().trim(),
-      userId: (userMap?['id'] ?? json['id'] ?? json['userId'])
-          ?.toString()
-          .trim(),
-      message: json['message']?.toString(),
+      verificationMethod: _firstNonEmpty([json['method']]),
+      userId: _firstNonEmpty([userMap?['id'], json['id'], json['userId']]),
+      message: _firstNonEmpty([json['message']]),
       user: userMap,
     );
   }
@@ -129,9 +173,11 @@ class OtpDispatchResult {
     final cd = payload['cooldownSeconds'] is num
         ? (payload['cooldownSeconds'] as num).toInt()
         : int.tryParse(payload['cooldownSeconds']?.toString() ?? '') ?? 50;
+    final rawMessage = payload['message']?.toString().trim();
     return OtpDispatchResult(
-      message:
-          payload['message']?.toString() ?? 'Новый код подтверждения отправлен',
+      message: (rawMessage != null && rawMessage.isNotEmpty)
+          ? rawMessage
+          : 'Новый код подтверждения отправлен',
       cooldownSeconds: cd,
     );
   }
@@ -144,17 +190,25 @@ class AdminAuthRepository {
 
   AdminAuthRepository(this._api);
 
-  JsonMap _asMap(dynamic raw) {
+  JsonMap _requireMap(dynamic raw, String fallbackError) {
     if (raw is JsonMap) return raw;
     if (raw is Map) return JsonMap.from(raw);
-    return <String, dynamic>{};
+    throw ApiException(fallbackError);
   }
 
-  /// Normalizes Russian phone numbers to `7XXXXXXXXXX` or lowercases emails.
+  JsonMap _unwrapEnvelope(JsonMap map) {
+    return map['data'] is Map ? JsonMap.from(map['data'] as Map) : map;
+  }
+
+  /// Normalizes Russian phone numbers to `7XXXXXXXXXX` or lowercases emails,
+  /// while leaving non-phone lettered inputs intact so validation surfaces clearly.
   String normalizeIdentifier(String raw) {
     final trimmed = raw.trim();
     if (trimmed.contains('@')) {
       return trimmed.toLowerCase();
+    }
+    if (RegExp(r'[a-zA-Zа-яА-ЯёЁ]').hasMatch(trimmed)) {
+      return trimmed;
     }
     final digits = trimmed.replaceAll(RegExp(r'\D'), '');
     if (digits.length == 10) return '7$digits';
@@ -189,10 +243,11 @@ class AdminAuthRepository {
           'appContext': appContext,
         },
       );
-      if (response.data is! Map) {
-        throw ApiException('Некорректный ответ сервера при входе');
-      }
-      return AdminAuthSessionResult.fromJson(_asMap(response.data));
+      final map = _requireMap(
+        response.data,
+        'Некорректный ответ сервера при входе',
+      );
+      return AdminAuthSessionResult.fromJson(map);
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
@@ -220,7 +275,11 @@ class AdminAuthRepository {
           'appContext': appContext,
         },
       );
-      return AdminAuthSessionResult.fromJson(_asMap(response.data));
+      final map = _requireMap(
+        response.data,
+        'Некорректный ответ сервера при проверке кода',
+      );
+      return AdminAuthSessionResult.fromJson(map);
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
@@ -242,7 +301,11 @@ class AdminAuthRepository {
           'appContext': appContext,
         },
       );
-      return OtpDispatchResult.fromJson(_asMap(response.data));
+      final map = _requireMap(
+        response.data,
+        'Некорректный ответ сервера при повторной отправке кода',
+      );
+      return OtpDispatchResult.fromJson(map);
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
@@ -263,8 +326,16 @@ class AdminAuthRepository {
           'appContext': appContext,
         },
       );
-      return _asMap(response.data)['message']?.toString() ??
-          'Код для сброса пароля отправлен';
+      final payload = _unwrapEnvelope(
+        _requireMap(
+          response.data,
+          'Некорректный ответ сервера при сбросе пароля',
+        ),
+      );
+      final message = payload['message']?.toString().trim();
+      return (message != null && message.isNotEmpty)
+          ? message
+          : 'Код для сброса пароля отправлен';
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
@@ -287,8 +358,16 @@ class AdminAuthRepository {
           'appContext': appContext,
         },
       );
-      return _asMap(response.data)['message']?.toString() ??
-          'Пароль успешно изменен';
+      final payload = _unwrapEnvelope(
+        _requireMap(
+          response.data,
+          'Некорректный ответ сервера при смене пароля',
+        ),
+      );
+      final message = payload['message']?.toString().trim();
+      return (message != null && message.isNotEmpty)
+          ? message
+          : 'Пароль успешно изменен';
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);

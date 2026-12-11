@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:developer';
-import 'dart:io';
 
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/foundation.dart';
@@ -28,7 +27,12 @@ import '../socket/socket_service.dart';
 
 @pragma('vm:entry-point')
 Future<void> firebaseMessagingBackgroundHandler(RemoteMessage message) async {
-  log('Background Admin FCM received: ${message.messageId}');
+  if (kDebugMode) {
+    log(
+      'Background Admin FCM received: ${message.messageId}',
+      name: 'AdminNotificationService',
+    );
+  }
 }
 
 final notificationServiceProvider = Provider<NotificationService>((ref) {
@@ -54,10 +58,19 @@ class NotificationService with WidgetsBindingObserver {
     AppRoutes.chatList,
   };
 
-  static const List<String> _superAdminOnlyPrefixes = [
+  static const Set<String> _publicAuthRoutes = {
+    AppRoutes.login,
+    '/forgot-password',
+    '/otp',
+    '/reset-password',
+  };
+
+  static const List<String> _privilegedAdminOnlyPrefixes = [
     AppRoutes.finance,
     AppRoutes.cashSettings,
     AppRoutes.staffList,
+    AppRoutes.staffCreate,
+    AppRoutes.staffDetail,
     '/admin/broadcast',
   ];
 
@@ -80,8 +93,11 @@ class NotificationService with WidgetsBindingObserver {
   StreamSubscription<String>? _tokenRefreshSub;
   StreamSubscription<RemoteMessage>? _onMessageSub;
   StreamSubscription<RemoteMessage>? _onMessageOpenedSub;
+  Timer? _terminatedRouteTimer;
+  Future<void>? _initInFlight;
 
   bool _isInitialized = false;
+  bool _isObserverAttached = false;
   bool _isLocalPluginReady = false;
   bool _isDisposed = false;
   bool _isAppInForeground = true;
@@ -95,36 +111,59 @@ class NotificationService with WidgetsBindingObserver {
     this._socketService,
   );
 
+  void _debugLog(String message) {
+    if (kDebugMode) {
+      log(message, name: 'AdminNotificationService');
+    }
+  }
+
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _isAppInForeground = state == AppLifecycleState.resumed;
   }
 
   void dispose() {
+    if (_isDisposed) return;
     _isDisposed = true;
-    WidgetsBinding.instance.removeObserver(this);
+    _terminatedRouteTimer?.cancel();
+    _terminatedRouteTimer = null;
+    if (_isObserverAttached) {
+      WidgetsBinding.instance.removeObserver(this);
+      _isObserverAttached = false;
+    }
     _socketService.stopListening('notification', _handleSocketMessage);
     _tokenRefreshSub?.cancel();
     _onMessageSub?.cancel();
     _onMessageOpenedSub?.cancel();
   }
 
-  Future<void> initialize() async {
-    if (_isInitialized || _isDisposed) return;
-    _isInitialized = true;
+  Future<void> initialize() {
+    if (_isInitialized || _isDisposed) return Future.value();
+    return _initInFlight ??= _performInitialize().whenComplete(() {
+      _initInFlight = null;
+    });
+  }
 
-    WidgetsBinding.instance.addObserver(this);
+  Future<void> _performInitialize() async {
+    if (!_isObserverAttached) {
+      WidgetsBinding.instance.addObserver(this);
+      _isObserverAttached = true;
+    }
+
     final currentLifecycle = WidgetsBinding.instance.lifecycleState;
     _isAppInForeground =
         currentLifecycle == null ||
         currentLifecycle == AppLifecycleState.resumed;
 
     await _initLocalNotifications();
+    if (_isDisposed) return;
+
     _socketService.listen('notification', _handleSocketMessage);
 
     // 1. Background -> Foreground FCM tap
+    await _onMessageOpenedSub?.cancel();
     _onMessageOpenedSub = FirebaseMessaging.onMessageOpenedApp.listen((msg) {
-      if (_isDisposed) return;
+      if (_isDisposed || !_ref.read(isAuthenticatedProvider)) return;
       final data = Map<String, dynamic>.from(msg.data);
       if (!_matchesAdminContext(data)) return;
       _refreshStateForEvent(data);
@@ -133,6 +172,8 @@ class NotificationService with WidgetsBindingObserver {
 
     // 2. Terminated -> Launched via FCM tap
     final initialMessage = await _fcm.getInitialMessage();
+    if (_isDisposed) return;
+
     if (initialMessage != null) {
       final data = Map<String, dynamic>.from(initialMessage.data);
       if (_matchesAdminContext(data)) {
@@ -142,6 +183,8 @@ class NotificationService with WidgetsBindingObserver {
       // 3. Terminated -> Launched via local notification tap
       final launchDetails = await _localPlugin
           .getNotificationAppLaunchDetails();
+      if (_isDisposed) return;
+
       final launchPayload = launchDetails?.notificationResponse?.payload;
       if (launchDetails?.didNotificationLaunchApp == true &&
           launchPayload != null &&
@@ -153,6 +196,19 @@ class NotificationService with WidgetsBindingObserver {
       }
     }
 
+    // Attach FCM streams unconditionally so silent dashboard invalidations and
+    // later OS-settings permission opt-ins work without requiring an app restart.
+    await _tokenRefreshSub?.cancel();
+    _tokenRefreshSub = _fcm.onTokenRefresh.listen((newToken) {
+      if (_isDisposed || !_ref.read(isAuthenticatedProvider)) return;
+      unawaited(_registerDeviceToken(newToken, forceRegister: true));
+    });
+
+    await _onMessageSub?.cancel();
+    _onMessageSub = FirebaseMessaging.onMessage.listen(
+      _handleFcmForegroundMessage,
+    );
+
     final settings = await _fcm.requestPermission(
       alert: true,
       badge: true,
@@ -162,43 +218,40 @@ class NotificationService with WidgetsBindingObserver {
 
     if (_isDisposed) return;
 
-    if (settings.authorizationStatus == AuthorizationStatus.authorized ||
-        settings.authorizationStatus == AuthorizationStatus.provisional) {
-      if (!kIsWeb && Platform.isIOS) {
-        await _fcm.setForegroundNotificationPresentationOptions(
-          alert: false,
-          badge: true,
-          sound: false,
-        );
-      }
-
-      _tokenRefreshSub = _fcm.onTokenRefresh.listen((newToken) {
-        if (_isDisposed || !_ref.read(isAuthenticatedProvider)) return;
-        unawaited(_registerDeviceToken(newToken, forceRegister: true));
-      });
-
-      _onMessageSub = FirebaseMessaging.onMessage.listen(
-        _handleFcmForegroundMessage,
+    if ((settings.authorizationStatus == AuthorizationStatus.authorized ||
+            settings.authorizationStatus == AuthorizationStatus.provisional) &&
+        !kIsWeb &&
+        defaultTargetPlatform == TargetPlatform.iOS) {
+      await _fcm.setForegroundNotificationPresentationOptions(
+        alert: false,
+        badge: true,
+        sound: false,
       );
     }
+
+    _isInitialized = true;
   }
 
   void _scheduleTerminatedRoute(Map<String, dynamic> data, {int attempt = 0}) {
     if (_isDisposed || attempt > 12) return;
 
-    Future.delayed(Duration(milliseconds: attempt == 0 ? 350 : 250), () {
-      if (_isDisposed) return;
-      final navContext = _navigatorKey.currentContext;
-      final isAuth = _ref.read(isAuthenticatedProvider);
+    _terminatedRouteTimer?.cancel();
+    _terminatedRouteTimer = Timer(
+      Duration(milliseconds: attempt == 0 ? 350 : 250),
+      () {
+        if (_isDisposed) return;
+        final navContext = _navigatorKey.currentContext;
+        final isAuth = _ref.read(isAuthenticatedProvider);
 
-      if (navContext == null || !navContext.mounted || !isAuth) {
-        _scheduleTerminatedRoute(data, attempt: attempt + 1);
-        return;
-      }
+        if (navContext == null || !navContext.mounted || !isAuth) {
+          _scheduleTerminatedRoute(data, attempt: attempt + 1);
+          return;
+        }
 
-      _refreshStateForEvent(data);
-      _routeFromData(data);
-    });
+        _refreshStateForEvent(data);
+        _routeFromData(data);
+      },
+    );
   }
 
   Future<void> _initLocalNotifications() async {
@@ -230,8 +283,6 @@ class NotificationService with WidgetsBindingObserver {
         playSound: true,
       ),
     );
-
-    // Switch to '@drawable/ic_stat_klinciti' once the monochrome vector drawable is added
 
     const androidInit = AndroidInitializationSettings(
       '@drawable/ic_stat_klinciti',
@@ -335,19 +386,41 @@ class NotificationService with WidgetsBindingObserver {
     }
   }
 
+  /// Clears local dedupe/token caches, pending deep-link timers, and OS tray notifications.
+  /// Safe to call on manual logout, forced 401/403 logout, or corrupt-session recovery.
+  Future<void> clearLocalNotificationState() async {
+    _terminatedRouteTimer?.cancel();
+    _terminatedRouteTimer = null;
+    _lastRegisteredToken = null;
+    _lastRegisteredUserId = null;
+    _recentNotificationIds.clear();
+
+    if (_isLocalPluginReady) {
+      try {
+        await _localPlugin.cancelAll();
+      } catch (e) {
+        _debugLog('⚠️ Failed to cancel local notifications: $e');
+      }
+    }
+  }
+
   Future<void> registerTokenAfterLogin() async {
-    if (_isDisposed) return;
+    if (_isDisposed || !_ref.read(isAuthenticatedProvider)) return;
     try {
       final fcmToken = await _fcm.getToken();
+      if (_isDisposed || !_ref.read(isAuthenticatedProvider)) return;
       if (fcmToken != null && fcmToken.isNotEmpty) {
         await _registerDeviceToken(fcmToken, forceRegister: true);
       }
     } catch (e) {
-      log('❌ Failed to register Admin FCM token: $e');
+      _debugLog('❌ Failed to register Admin FCM token: $e');
     }
   }
 
   Future<void> unregisterTokenOnLogout() async {
+    // Clear local state immediately so an outlived timeout can never wipe a subsequent login.
+    await clearLocalNotificationState();
+
     try {
       final fcmToken = await _fcm.getToken();
       await _apiClient.dio.post(
@@ -357,18 +430,9 @@ class NotificationService with WidgetsBindingObserver {
           'appContext': kAppContext,
         },
       );
-      log('✅ Admin FCM token unregistered on logout');
+      _debugLog('✅ Admin FCM token unregistered on logout');
     } catch (e) {
-      log('⚠️ Failed to unregister Admin FCM token: $e');
-    } finally {
-      _lastRegisteredToken = null;
-      _lastRegisteredUserId = null;
-      _recentNotificationIds.clear();
-      if (_isLocalPluginReady) {
-        try {
-          await _localPlugin.cancelAll();
-        } catch (_) {}
-      }
+      _debugLog('⚠️ Failed to unregister Admin FCM token: $e');
     }
   }
 
@@ -376,7 +440,7 @@ class NotificationService with WidgetsBindingObserver {
     String fcmToken, {
     bool forceRegister = false,
   }) async {
-    if (_isDisposed) return;
+    if (_isDisposed || !_ref.read(isAuthenticatedProvider)) return;
 
     final cleanFcmToken = fcmToken.trim();
     if (cleanFcmToken.isEmpty) return;
@@ -391,11 +455,16 @@ class NotificationService with WidgetsBindingObserver {
 
     try {
       final token = await _apiClient.getToken();
-      if (token == null || token.trim().isEmpty) return;
+      if (_isDisposed ||
+          !_ref.read(isAuthenticatedProvider) ||
+          token == null ||
+          token.trim().isEmpty) {
+        return;
+      }
 
       final String deviceType = kIsWeb
           ? 'WEB'
-          : (Platform.isIOS ? 'IOS' : 'ANDROID');
+          : (defaultTargetPlatform == TargetPlatform.iOS ? 'IOS' : 'ANDROID');
 
       await _apiClient.dio.post(
         '/fcm/save-fcm',
@@ -406,11 +475,17 @@ class NotificationService with WidgetsBindingObserver {
         },
       );
 
+      if (_isDisposed ||
+          !_ref.read(isAuthenticatedProvider) ||
+          _currentAdminId() != currentUserId) {
+        return;
+      }
+
       _lastRegisteredToken = cleanFcmToken;
       _lastRegisteredUserId = currentUserId;
-      log('✅ Admin FCM Token registered ($deviceType)');
+      _debugLog('✅ Admin FCM Token registered ($deviceType)');
     } catch (e) {
-      log('❌ Admin FCM Token registration failed: $e');
+      _debugLog('❌ Admin FCM Token registration failed: $e');
     }
   }
 
@@ -457,7 +532,11 @@ class NotificationService with WidgetsBindingObserver {
             .currentConfiguration
             .uri
             .toString();
-        if (currentRoute.contains('${AppRoutes.chatDetail}/$sessionId')) {
+        final encodedSessionId = Uri.encodeComponent(sessionId);
+        if (currentRoute.contains('${AppRoutes.chatDetail}/$sessionId') ||
+            currentRoute.contains(
+              '${AppRoutes.chatDetail}/$encodedSessionId',
+            )) {
           return true;
         }
       } catch (_) {}
@@ -481,9 +560,10 @@ class NotificationService with WidgetsBindingObserver {
     _refreshStateForEvent(payloadData);
 
     // Avoid racing Android/iOS native FCM banner while app is backgrounded
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
     final isForeground =
         _isAppInForeground &&
-        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed;
+        (lifecycle == null || lifecycle == AppLifecycleState.resumed);
     if (fromSocket && !isForeground) return;
 
     final now = DateTime.now();
@@ -505,40 +585,50 @@ class NotificationService with WidgetsBindingObserver {
         'NORMAL';
 
     // Matches Android FCM native notify(gcm.n.tag, 0) for atomic deduplication
-    final int notificationIntId = (!kIsWeb && Platform.isAndroid)
+    final int notificationIntId =
+        (!kIsWeb && defaultTargetPlatform == TargetPlatform.android)
         ? 0
         : (id.hashCode & 0x7FFFFFFF);
 
-    _localPlugin.show(
-      notificationIntId,
-      title,
-      body,
-      NotificationDetails(
-        android: AndroidNotificationDetails(
-          isUrgent ? _urgentChannelId : _generalChannelId,
-          isUrgent ? 'Системные уведомления Admin' : 'Общие уведомления Admin',
-          channelDescription: isUrgent
-              ? 'Новые заявки, споры, модерация и финансовые оповещения'
-              : 'Информационные оповещения и сводки',
-          icon: '@drawable/ic_stat_klinciti',
-          tag: id,
-          color: const Color(0xFF0F172A),
-          importance: isUrgent ? Importance.max : Importance.defaultImportance,
-          priority: isUrgent ? Priority.high : Priority.defaultPriority,
-          enableVibration: isUrgent,
-          playSound: true,
-        ),
-
-        iOS: DarwinNotificationDetails(
-          presentAlert: true,
-          presentBadge: true,
-          presentSound: isUrgent,
-          interruptionLevel: isUrgent
-              ? InterruptionLevel.timeSensitive
-              : InterruptionLevel.active,
-        ),
-      ),
-      payload: stringifiedPayload,
+    unawaited(
+      _localPlugin
+          .show(
+            notificationIntId,
+            title,
+            body,
+            NotificationDetails(
+              android: AndroidNotificationDetails(
+                isUrgent ? _urgentChannelId : _generalChannelId,
+                isUrgent
+                    ? 'Системные уведомления Admin'
+                    : 'Общие уведомления Admin',
+                channelDescription: isUrgent
+                    ? 'Новые заявки, споры, модерация и финансовые оповещения'
+                    : 'Информационные оповещения и сводки',
+                icon: '@drawable/ic_stat_klinciti',
+                tag: id,
+                color: const Color(0xFF0F172A),
+                importance: isUrgent
+                    ? Importance.max
+                    : Importance.defaultImportance,
+                priority: isUrgent ? Priority.high : Priority.defaultPriority,
+                enableVibration: isUrgent,
+                playSound: true,
+              ),
+              iOS: DarwinNotificationDetails(
+                presentAlert: true,
+                presentBadge: true,
+                presentSound: isUrgent,
+                interruptionLevel: isUrgent
+                    ? InterruptionLevel.timeSensitive
+                    : InterruptionLevel.active,
+              ),
+            ),
+            payload: stringifiedPayload,
+          )
+          .catchError((Object e) {
+            _debugLog('⚠️ Local notification display skipped: $e');
+          }),
     );
   }
 
@@ -550,6 +640,8 @@ class NotificationService with WidgetsBindingObserver {
     final title = message.notification?.title ?? data['title']?.toString();
     final body = message.notification?.body ?? data['body']?.toString();
     if ((title == null || title.isEmpty) && (body == null || body.isEmpty)) {
+      // Still refresh dashboards for silent data-only FCM payloads
+      _refreshStateForEvent(data);
       return;
     }
 
@@ -575,23 +667,14 @@ class NotificationService with WidgetsBindingObserver {
 
       final nestedData = _decodeJsonMap(data['data']) ?? const {};
 
-      final Map<String, dynamic> mergedPayload = {
-        if (data['notificationId'] != null)
-          'notificationId': data['notificationId'],
-        if (data['appContext'] != null) 'appContext': data['appContext'],
-        if (data['app_context'] != null) 'app_context': data['app_context'],
-        if (data['urgency'] != null) 'urgency': data['urgency'],
-        if (data['type'] != null) 'type': data['type'],
-        if (data['subType'] != null) 'subType': data['subType'],
-        if (data['url'] != null) 'url': data['url'],
-        if (data['sessionId'] != null) 'sessionId': data['sessionId'],
-        if (data['partnerId'] != null) 'partnerId': data['partnerId'],
-        if (data['jobId'] != null) 'jobId': data['jobId'],
-        if (data['workerId'] != null) 'workerId': data['workerId'],
-        if (data['reviewId'] != null) 'reviewId': data['reviewId'],
-        if (data['paymentId'] != null) 'paymentId': data['paymentId'],
-      };
-
+      // Preserve all non-null top-level keys (orderId, chatSessionId, senderId, etc.)
+      // before overlaying nested `data` fields.
+      final Map<String, dynamic> mergedPayload = {};
+      data.forEach((key, value) {
+        if (key != 'data' && value != null) {
+          mergedPayload[key] = value;
+        }
+      });
       nestedData.forEach((key, value) {
         if (value != null) {
           mergedPayload[key] = value;
@@ -621,11 +704,12 @@ class NotificationService with WidgetsBindingObserver {
         fromSocket: true,
       );
     } catch (e) {
-      log('❌ Admin Socket Payload Parse Error: $e');
+      _debugLog('❌ Admin Socket Payload Parse Error: $e');
     }
   }
 
   void _onSelectNotification(NotificationResponse response) {
+    if (_isDisposed || !_ref.read(isAuthenticatedProvider)) return;
     final rawPayload = response.payload;
     if (rawPayload == null || rawPayload.isEmpty) return;
 
@@ -639,13 +723,32 @@ class NotificationService with WidgetsBindingObserver {
   // ==============================================================
   // ADMIN DEEP-LINK ROUTER (Shell-Branch & RBAC Safe)
   // ==============================================================
+  bool _matchesRoutePrefix(String path, String prefix) {
+    return path == prefix || path.startsWith('$prefix/');
+  }
+
   bool _canAccessPath(String path) {
-    final isSuperAdmin = _ref.read(isSuperAdminProvider);
-    if (isSuperAdmin) return true;
-    return !_superAdminOnlyPrefixes.any((prefix) => path.startsWith(prefix));
+    if (_ref.read(isSuperAdminProvider)) return true;
+    return !_privilegedAdminOnlyPrefixes.any(
+      (prefix) => _matchesRoutePrefix(path, prefix),
+    );
+  }
+
+  bool _isSafeInternalTarget(Uri uri) {
+    if (uri.hasScheme || uri.hasAuthority) return false;
+    final path = uri.path;
+    if (path.isEmpty || path == '/') return false;
+    if (_publicAuthRoutes.any((r) => _matchesRoutePrefix(path, r))) {
+      return false;
+    }
+    if (_matchesRoutePrefix(path, AppRoutes.profileDummy)) {
+      return false;
+    }
+    return true;
   }
 
   void _routeFromData(Map<String, dynamic> data) {
+    if (_isDisposed || !_ref.read(isAuthenticatedProvider)) return;
     final context = _navigatorKey.currentContext;
     if (context == null || !context.mounted) return;
 
@@ -692,14 +795,15 @@ class NotificationService with WidgetsBindingObserver {
 
     // 3. Chat messages
     if (sessionId != null && sessionId.isNotEmpty) {
+      final safeSession = Uri.encodeComponent(sessionId);
       final path = (partnerId != null && partnerId.isNotEmpty)
-          ? '${AppRoutes.chatDetail}/$sessionId/$partnerId'
-          : '${AppRoutes.chatDetail}/$sessionId';
+          ? '${AppRoutes.chatDetail}/$safeSession/${Uri.encodeComponent(partnerId)}'
+          : '${AppRoutes.chatDetail}/$safeSession';
       context.push(path);
       return;
     }
 
-    // 4. Finance / T-Bank payouts & refunds (Super Admin only)
+    // 4. Finance / T-Bank payouts & refunds (Privileged Admin only)
     if (type.contains('PAYOUT') ||
         type.contains('PAYMENT') ||
         type.contains('REFUND')) {
@@ -713,28 +817,32 @@ class NotificationService with WidgetsBindingObserver {
 
     // 5. Direct entity IDs (prioritized over generic rawUrl to prevent path mismatches)
     if (workerId != null && workerId.isNotEmpty) {
-      context.push('${AppRoutes.workerDetail}/$workerId');
+      context.push(
+        '${AppRoutes.workerDetail}/${Uri.encodeComponent(workerId)}',
+      );
       return;
     }
     if (jobId != null && jobId.isNotEmpty) {
-      context.push('${AppRoutes.jobDetail}/$jobId');
+      context.push('${AppRoutes.jobDetail}/${Uri.encodeComponent(jobId)}');
       return;
     }
 
     // 6. Direct internal URL fallback (shell-branch & RBAC safe)
     if (rawUrl.startsWith('/') && !rawUrl.startsWith('//') && rawUrl != '/') {
       final parsedUri = Uri.tryParse(rawUrl);
-      final path = parsedUri?.path ?? rawUrl;
-      if (!_canAccessPath(path)) {
-        context.push(AppRoutes.notifications);
+      if (parsedUri != null && _isSafeInternalTarget(parsedUri)) {
+        final path = parsedUri.path;
+        if (!_canAccessPath(path)) {
+          context.push(AppRoutes.notifications);
+          return;
+        }
+        if (_shellBranchPaths.contains(path)) {
+          context.go(rawUrl);
+        } else {
+          context.push(rawUrl);
+        }
         return;
       }
-      if (_shellBranchPaths.contains(path)) {
-        context.go(rawUrl);
-      } else {
-        context.push(rawUrl);
-      }
-      return;
     }
 
     context.push(AppRoutes.notifications);
