@@ -1,19 +1,38 @@
+import 'dart:io';
+
+import 'package:dio/dio.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:image_picker/image_picker.dart';
 
 import '../../../core/network/api_client.dart';
 import '../../../core/network/api_exceptions.dart';
+import '../../../core/network/uploader_service.dart';
 import 'admin_cleaning_models.dart';
+
+class AdminDeletePackageResult {
+  /// 'DELETED' | 'ARCHIVED'
+  final String action;
+  final String message;
+
+  const AdminDeletePackageResult({required this.action, required this.message});
+
+  bool get wasHardDeleted => action == 'DELETED';
+}
 
 final adminCleaningRepositoryProvider = Provider<AdminCleaningRepository>((
   ref,
 ) {
-  return AdminCleaningRepository(ref.watch(apiClientProvider));
+  return AdminCleaningRepository(
+    ref.watch(apiClientProvider),
+    ref.watch(uploaderServiceProvider),
+  );
 });
 
 class AdminCleaningRepository {
   final ApiClient _api;
+  final UploaderService _uploader;
 
-  AdminCleaningRepository(this._api);
+  AdminCleaningRepository(this._api, this._uploader);
 
   static final RegExp _uuidRegex = RegExp(
     r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$',
@@ -44,25 +63,35 @@ class AdminCleaningRepository {
     }
   }
 
-  /// POST /api/cleaning-packages/admin/packages
-  /// PATCH /api/cleaning-packages/admin/packages/:packageId
+  /// POST /api/cleaning-packages/admin/packages (supports Idempotency-Key)
+  /// PATCH /api/cleaning-packages/admin/packages/:packageId (requires expectedVersion)
   Future<AdminCleaningPackageModel> upsertPackage({
     String? packageId,
     required JsonMap payload,
+    String? idempotencyKey,
+    int? expectedVersion,
   }) async {
-    if (packageId != null && packageId.trim().isNotEmpty) {
+    final isUpdate = packageId != null && packageId.trim().isNotEmpty;
+    if (isUpdate) {
       _assertUuid(packageId, 'packageId');
+      if (expectedVersion == null || expectedVersion < 1) {
+        throw ApiException('Отсутствует версия пакета для сохранения');
+      }
     }
 
     try {
-      final response = (packageId == null || packageId.trim().isEmpty)
+      final response = !isUpdate
           ? await _api.dio.post(
               '/cleaning-packages/admin/packages',
               data: payload,
+              options:
+                  (idempotencyKey != null && idempotencyKey.trim().isNotEmpty)
+                  ? Options(headers: {'Idempotency-Key': idempotencyKey.trim()})
+                  : null,
             )
           : await _api.dio.patch(
               '/cleaning-packages/admin/packages/${Uri.encodeComponent(packageId.trim())}',
-              data: payload,
+              data: {...payload, 'expectedVersion': expectedVersion},
             );
 
       final body = response.data is Map
@@ -79,19 +108,82 @@ class AdminCleaningRepository {
   }
 
   /// PATCH /api/cleaning-packages/admin/packages/:packageId/toggle
-  Future<void> togglePackage(String packageId, bool isActive) async {
+  Future<AdminCleaningPackageModel> togglePackage(
+    String packageId,
+    bool isActive, {
+    int? expectedVersion,
+  }) async {
     final cleanId = packageId.trim();
     _assertUuid(cleanId, 'packageId');
 
     try {
-      await _api.dio.patch(
+      final response = await _api.dio.patch(
         '/cleaning-packages/admin/packages/${Uri.encodeComponent(cleanId)}/toggle',
-        data: {'isActive': isActive},
+        data: {
+          'isActive': isActive,
+          if (expectedVersion != null) 'expectedVersion': expectedVersion,
+        },
+      );
+      final body = response.data is Map
+          ? JsonMap.from(response.data as Map)
+          : <String, dynamic>{};
+      final data = body['data'] is Map
+          ? JsonMap.from(body['data'] as Map)
+          : body;
+      return AdminCleaningPackageModel.fromJson(data);
+    } catch (e) {
+      if (e is ApiException) rethrow;
+      throw ApiException.fromDioException(e);
+    }
+  }
+
+  /// DELETE /api/cleaning-packages/admin/packages/:packageId
+  /// Hard-deletes unused packages; safely archives packages referenced by orders.
+  Future<AdminDeletePackageResult> deletePackage(String packageId) async {
+    final cleanId = packageId.trim();
+    _assertUuid(cleanId, 'packageId');
+
+    try {
+      final response = await _api.dio.delete(
+        '/cleaning-packages/admin/packages/${Uri.encodeComponent(cleanId)}',
+      );
+      final body = response.data is Map
+          ? JsonMap.from(response.data as Map)
+          : <String, dynamic>{};
+
+      return AdminDeletePackageResult(
+        action: (body['action'] ?? 'DELETED').toString().trim().toUpperCase(),
+        message: (body['message'] ?? 'Пакет удалён').toString().trim(),
       );
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
     }
+  }
+
+  /// Requests a MinIO Presigned PUT URL from `/cleaning-packages/admin/packages/presigned-url`
+  /// and uploads the compressed, EXIF-stripped image directly to MinIO.
+  Future<String> uploadPackagePhoto(XFile file, {String? packageId}) async {
+    final cleanPkgId = packageId?.trim();
+    if (cleanPkgId != null && cleanPkgId.isNotEmpty) {
+      _assertUuid(cleanPkgId, 'packageId');
+    }
+
+    final filePath = file.path.trim();
+    if (filePath.isEmpty) {
+      throw ApiException('Не удалось получить путь к выбранному файлу');
+    }
+
+    return _uploader.uploadFileDirectly(
+      file: File(filePath),
+      endpoint: '/cleaning-packages/admin/packages/presigned-url',
+      payloadData: {
+        if (cleanPkgId != null && cleanPkgId.isNotEmpty)
+          'packageId': cleanPkgId,
+      },
+      compress: true,
+      imageContext: 'banner',
+    );
   }
 
   /// GET /api/cleaning-packages/admin/rosters
@@ -140,7 +232,7 @@ class AdminCleaningRepository {
       final body = response.data is Map
           ? JsonMap.from(response.data as Map)
           : <String, dynamic>{};
-      return (body['message'] ?? 'Мастер успешно назначен').toString();
+      return (body['message'] ?? 'Мастер успешно назначен').toString().trim();
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
@@ -160,7 +252,9 @@ class AdminCleaningRepository {
       final body = response.data is Map
           ? JsonMap.from(response.data as Map)
           : <String, dynamic>{};
-      return (body['message'] ?? 'Выплата мастеру инициирована').toString();
+      return (body['message'] ?? 'Выплата мастеру инициирована')
+          .toString()
+          .trim();
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
@@ -187,18 +281,19 @@ class AdminCleaningRepository {
       final body = response.data is Map
           ? JsonMap.from(response.data as Map)
           : <String, dynamic>{};
-      return (body['message'] ?? 'Пакет отменён, возврат оформлен').toString();
+      return (body['message'] ?? 'Пакет отменён, возврат оформлен')
+          .toString()
+          .trim();
     } catch (e) {
       if (e is ApiException) rethrow;
       throw ApiException.fromDioException(e);
     }
   }
 
-  /// Loads root categories for the package editor dropdown.
-  /// Adjust the path if your backend serves categories at `/admin/categories`.
+  /// GET /api/categories (for category picker in Step 1 of wizard)
   Future<List<AdminCategoryOption>> fetchCategories() async {
     try {
-      final response = await _api.dio.get('/categories');
+      final response = await _api.dio.get('/categories/list');
       final raw = response.data is List
           ? response.data as List<dynamic>
           : (response.data is Map && response.data['data'] is List
@@ -215,8 +310,7 @@ class AdminCleaningRepository {
     }
   }
 
-  /// Loads active workers for the searchable assignment modal (gracefully returns
-  /// empty list if endpoint path differs, falling back to manual UUID entry).
+  /// GET /api/admin/workers (searchable active worker directory for assignment sheet)
   Future<List<AdminWorkerOption>> searchActiveWorkers({String? query}) async {
     try {
       final response = await _api.dio.get(

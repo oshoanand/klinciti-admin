@@ -1,14 +1,16 @@
 import 'dart:math';
-import 'dart:ui' show FontFeature;
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
+import 'package:image_picker/image_picker.dart';
 
-import '../../../../core/network/api_exceptions.dart';
+import '../../../core/network/api_exceptions.dart';
+import '../data/admin_cleaning_repository.dart';
 import '../providers/admin_cleaning_provider.dart';
+import 'widgets/admin_package_photos_picker.dart';
 
 class AdminCleaningPackageWizardScreen extends ConsumerStatefulWidget {
   final AdminCleaningPackageModel? existing;
@@ -119,12 +121,16 @@ class _AdminCleaningPackageWizardScreenState
   late final TextEditingController _sortOrderCtrl;
 
   late List<AdminScopeItem> _scopeItems;
+  late List<String> _photos;
+  int _uploadingPhotoCount = 0;
+
   late Set<int> _selectedWeekdays;
   late Set<String> _selectedTimeSlots;
   late bool _isFeatured;
   late bool _isActive;
 
   bool get _isEditing => _sourcePackage != null;
+  bool get _isUploadingPhotos => _uploadingPhotoCount > 0;
 
   @override
   void initState() {
@@ -148,6 +154,17 @@ class _AdminCleaningPackageWizardScreenState
     return 'pkg_create_${DateTime.now().millisecondsSinceEpoch}_$hex';
   }
 
+  AdminCleaningPackageModel? _findPackageById(
+    List<AdminCleaningPackageModel>? list,
+    String? id,
+  ) {
+    if (list == null || id == null || id.trim().isEmpty) return null;
+    for (final item in list) {
+      if (item.id == id.trim()) return item;
+    }
+    return null;
+  }
+
   void _initControllers() {
     _periodType = 'WEEKLY';
     _selectedCategoryId = widget.fallbackCategoryId ?? '';
@@ -168,6 +185,7 @@ class _AdminCleaningPackageWizardScreenState
     _sortOrderCtrl = TextEditingController();
 
     _scopeItems = [];
+    _photos = [];
     _selectedWeekdays = {1, 3, 5};
     _selectedTimeSlots = {'09:00-12:00', '13:00-16:00', '17:00-20:00'};
     _isFeatured = false;
@@ -201,7 +219,6 @@ class _AdminCleaningPackageWizardScreenState
     if (!_isDirty) {
       setState(() => _isDirty = true);
     } else if (_currentStep == 1) {
-      // Keep live pricing split & customer preview card synchronized
       setState(() {});
     }
   }
@@ -246,6 +263,7 @@ class _AdminCleaningPackageWizardScreenState
         visitNumbers: [2],
       ),
     ];
+    _photos = [];
     _selectedWeekdays = {1, 3, 5};
     _selectedTimeSlots = {'09:00-12:00', '13:00-16:00', '17:00-20:00'};
     _isFeatured = false;
@@ -277,6 +295,7 @@ class _AdminCleaningPackageWizardScreenState
     _slaAlertHoursCtrl.text = pkg.slaUnassignedAlertHours.toString();
     _sortOrderCtrl.text = pkg.sortOrder.toString();
     _scopeItems = List<AdminScopeItem>.of(pkg.serviceScope);
+    _photos = List<String>.of(pkg.photos);
     _selectedWeekdays = Set<int>.of(pkg.defaultWeekdays);
     _selectedTimeSlots = Set<String>.of(pkg.allowedTimeSlots);
     _isFeatured = pkg.isFeatured;
@@ -295,11 +314,74 @@ class _AdminCleaningPackageWizardScreenState
   }
 
   // ===========================================================================
+  // PHOTO UPLOADS (DIRECT TO MINIO VIA PRESIGNED PUT URL)
+  // ===========================================================================
+
+  Future<void> _handlePhotosPicked(List<XFile> files) async {
+    if (files.isEmpty) return;
+    final repo = ref.read(adminCleaningRepositoryProvider);
+    final packageId = _sourcePackage?.id;
+
+    setState(() => _uploadingPhotoCount += files.length);
+
+    for (final file in files) {
+      try {
+        final publicUrl = await repo.uploadPackagePhoto(
+          file,
+          packageId: packageId,
+        );
+        if (!mounted) return;
+        setState(() {
+          if (_photos.length < AdminPackagePhotosPicker.maxPhotos &&
+              !_photos.contains(publicUrl)) {
+            _photos.add(publicUrl);
+            _isDirty = true;
+          }
+        });
+      } on ApiException catch (e) {
+        if (mounted) _showSnack(e.message, isError: true);
+      } catch (_) {
+        if (mounted) {
+          _showSnack('Не удалось загрузить фотографию', isError: true);
+        }
+      } finally {
+        if (mounted) {
+          setState(() {
+            _uploadingPhotoCount = (_uploadingPhotoCount - 1).clamp(0, 100);
+          });
+        }
+      }
+    }
+  }
+
+  void _removePhotoAt(int index) {
+    if (index < 0 || index >= _photos.length) return;
+    _markDirty(() => _photos.removeAt(index));
+  }
+
+  void _makePhotoCover(int index) {
+    if (index <= 0 || index >= _photos.length) return;
+    _markDirty(() {
+      final selected = _photos.removeAt(index);
+      _photos.insert(0, selected);
+    });
+  }
+
+  // ===========================================================================
   // NAVIGATION & POPSCOPE UNSAVED-CHANGES GUARD
   // ===========================================================================
 
   Future<bool> _confirmDiscardIfDirty() async {
-    if (!_isDirty || _isSaving) return true;
+    if (_isSaving || _isUploadingPhotos) {
+      _showSnack(
+        _isUploadingPhotos
+            ? 'Дождитесь завершения загрузки фотографий'
+            : 'Сохранение ещё выполняется',
+        isError: true,
+      );
+      return false;
+    }
+    if (!_isDirty) return true;
 
     final discard = await showDialog<bool>(
       context: context,
@@ -317,7 +399,7 @@ class _AdminCleaningPackageWizardScreenState
         actions: [
           TextButton(
             onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Продолжить редактирование'),
+            child: const Text('Продолжить'),
           ),
           FilledButton(
             style: FilledButton.styleFrom(
@@ -360,7 +442,21 @@ class _AdminCleaningPackageWizardScreenState
       );
   }
 
+  String? _findInvalidVisitScopeMessage() {
+    for (final item in _scopeItems) {
+      if (item.visitNumbers.any((n) => n > _totalVisits)) {
+        return 'Задача «${item.label}» ссылается на визит больше общего числа визитов ($_totalVisits)';
+      }
+    }
+    return null;
+  }
+
   bool _validateCurrentStep() {
+    if (_isUploadingPhotos) {
+      _showSnack('Дождитесь завершения загрузки фотографий', isError: true);
+      return false;
+    }
+
     switch (_currentStep) {
       case 0:
         if (!(_step1FormKey.currentState?.validate() ?? false)) return false;
@@ -385,13 +481,16 @@ class _AdminCleaningPackageWizardScreenState
 
       case 1:
         if (!(_step2FormKey.currentState?.validate() ?? false)) return false;
-        final base = _parseRub(_baseRubCtrl.text);
-        final disc = _parseRub(_discRubCtrl.text);
-        if (disc > base) {
+        if (_discKopeks > _baseKopeks) {
           _showSnack(
             'Цена со скидкой не может превышать базовую стоимость',
             isError: true,
           );
+          return false;
+        }
+        final scopeErr = _findInvalidVisitScopeMessage();
+        if (scopeErr != null) {
+          _showSnack(scopeErr, isError: true);
           return false;
         }
         return true;
@@ -471,113 +570,21 @@ class _AdminCleaningPackageWizardScreenState
     AdminScopeItem? existing,
     int? editIndex,
   }) async {
-    final labelCtrl = TextEditingController(text: existing?.label ?? '');
-    final visitsCtrl = TextEditingController(
-      text: existing != null && existing.visitNumbers.isNotEmpty
-          ? existing.visitNumbers.join(', ')
-          : '',
-    );
-    final totalVisits = int.tryParse(_totalVisitsCtrl.text.trim()) ?? 3;
-    final dialogFormKey = GlobalKey<FormState>();
+    final existingCodes = _scopeItems
+        .asMap()
+        .entries
+        .where((e) => e.key != editIndex)
+        .map((e) => e.value.code)
+        .toSet();
 
     final saved = await showDialog<AdminScopeItem>(
       context: context,
-      builder: (ctx) => AlertDialog(
-        backgroundColor: Colors.white,
-        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
-        title: Text(
-          existing == null ? 'Добавить задачу в чек-лист' : 'Изменить задачу',
-          style: const TextStyle(fontSize: 16.5, fontWeight: FontWeight.w800),
-        ),
-        content: Form(
-          key: dialogFormKey,
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              TextFormField(
-                controller: labelCtrl,
-                autofocus: true,
-                decoration: const InputDecoration(
-                  labelText: 'Название задачи *',
-                  hintText: 'Например: Мытьё окон или уборка кухни',
-                  border: OutlineInputBorder(),
-                ),
-                validator: (v) => (v == null || v.trim().length < 2)
-                    ? 'Минимум 2 символа'
-                    : null,
-              ),
-              const SizedBox(height: 12),
-              TextFormField(
-                controller: visitsCtrl,
-                decoration: InputDecoration(
-                  labelText: 'Визиты (пусто = каждый визит)',
-                  hintText: 'Например: 1, 3 (из $totalVisits)',
-                  border: const OutlineInputBorder(),
-                ),
-                validator: (v) {
-                  final raw = (v ?? '').trim();
-                  if (raw.isEmpty) return null;
-                  final parts = raw
-                      .split(RegExp(r'[,\s]+'))
-                      .where((s) => s.isNotEmpty);
-                  for (final p in parts) {
-                    final n = int.tryParse(p);
-                    if (n == null || n < 1 || n > 31) {
-                      return 'Укажите номера визитов от 1 до 31 через запятую';
-                    }
-                  }
-                  return null;
-                },
-              ),
-            ],
-          ),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Отмена'),
-          ),
-          FilledButton(
-            style: FilledButton.styleFrom(backgroundColor: _inkPrimary),
-            onPressed: () {
-              if (!dialogFormKey.currentState!.validate()) return;
-              final label = labelCtrl.text.trim();
-              final rawVisits = visitsCtrl.text.trim();
-              final visitNums = rawVisits.isEmpty
-                  ? <int>[]
-                  : (rawVisits
-                        .split(RegExp(r'[,\s]+'))
-                        .where((s) => s.isNotEmpty)
-                        .map(int.parse)
-                        .toSet()
-                        .toList()
-                      ..sort());
-
-              var code =
-                  existing?.code ??
-                  _slugifyTaskCode(label, editIndex ?? _scopeItems.length);
-              final existingCodes = _scopeItems
-                  .asMap()
-                  .entries
-                  .where((e) => e.key != editIndex)
-                  .map((e) => e.value.code)
-                  .toSet();
-              if (existingCodes.contains(code)) {
-                code = '${code}_${_scopeItems.length + 1}';
-              }
-
-              Navigator.pop(
-                ctx,
-                AdminScopeItem(
-                  code: code,
-                  label: label,
-                  visitNumbers: visitNums,
-                ),
-              );
-            },
-            child: const Text('Сохранить'),
-          ),
-        ],
+      builder: (_) => _ScopeItemDialog(
+        existing: existing,
+        totalVisits: _totalVisits,
+        existingCodes: existingCodes,
+        slugify: (label) =>
+            _slugifyTaskCode(label, editIndex ?? _scopeItems.length),
       ),
     );
 
@@ -628,9 +635,16 @@ class _AdminCleaningPackageWizardScreenState
       return;
     }
 
+    final scopeErr = _findInvalidVisitScopeMessage();
+    if (scopeErr != null) {
+      setState(() => _currentStep = 0);
+      _showSnack(scopeErr, isError: true);
+      return;
+    }
+
     final targetActive = forceActiveState ?? _isActive;
 
-    // Guardrail: explicit confirmation when publishing >40% discount
+    // Guardrail: explicit confirmation when publishing >=40% discount
     if (targetActive && _savingsPercent >= 40) {
       final proceed = await showDialog<bool>(
         context: context,
@@ -679,6 +693,7 @@ class _AdminCleaningPackageWizardScreenState
       'discountedPriceKopeks': _discKopeks,
       'commissionBps': (_commPct * 100).round(),
       'serviceScope': _scopeItems.map((s) => s.toJson()).toList(),
+      'photos': List<String>.of(_photos),
       'defaultWeekdays': sortedDays,
       'allowedTimeSlots': sortedSlots,
       'rescheduleCutoffHours': int.parse(_cutoffHoursCtrl.text.trim()),
@@ -733,7 +748,7 @@ class _AdminCleaningPackageWizardScreenState
         title: const Row(
           children: [
             Icon(
-              LucideIcons.triangle_alert,
+              LucideIcons.triangle_exclamation_point,
               color: Color(0xFFD97706),
               size: 22,
             ),
@@ -765,7 +780,7 @@ class _AdminCleaningPackageWizardScreenState
       await ref.read(adminCleaningPackagesProvider.notifier).refreshCatalog();
       final freshList = ref.read(adminCleaningPackagesProvider).valueOrNull;
       final targetId = _sourcePackage?.id ?? widget.packageId;
-      final fresh = freshList?.where((p) => p.id == targetId).firstOrNull;
+      final fresh = _findPackageById(freshList, targetId);
       if (fresh != null && mounted) {
         setState(() => _hydrateFromPackage(fresh));
         _showSnack('Загружена актуальная версия v${fresh.version}');
@@ -779,7 +794,6 @@ class _AdminCleaningPackageWizardScreenState
 
   @override
   Widget build(BuildContext context) {
-    // Support deep-linking by packageId when `existing` wasn't passed via extra
     if (!_hydrated && widget.packageId != null) {
       final catalogAsync = ref.watch(adminCleaningPackagesProvider);
       return Scaffold(
@@ -792,9 +806,7 @@ class _AdminCleaningPackageWizardScreenState
           loading: () => const Center(child: CircularProgressIndicator()),
           error: (err, _) => Center(child: Text(err.toString())),
           data: (list) {
-            final found = list
-                .where((p) => p.id == widget.packageId)
-                .firstOrNull;
+            final found = _findPackageById(list, widget.packageId);
             if (found == null) {
               return const Center(child: Text('Пакет не найден'));
             }
@@ -812,7 +824,8 @@ class _AdminCleaningPackageWizardScreenState
     final bottomInset = MediaQuery.paddingOf(context).bottom;
 
     return PopScope<bool>(
-      canPop: _allowDirectPop || (!_isDirty && !_isSaving),
+      canPop:
+          _allowDirectPop || (!_isDirty && !_isSaving && !_isUploadingPhotos),
       onPopInvokedWithResult: (didPop, _) async {
         if (didPop) return;
         await _handleExitRequest();
@@ -828,7 +841,9 @@ class _AdminCleaningPackageWizardScreenState
           leading: IconButton(
             tooltip: 'Закрыть',
             icon: const Icon(LucideIcons.x, color: _inkPrimary),
-            onPressed: _isSaving ? null : _handleExitRequest,
+            onPressed: (_isSaving || _isUploadingPhotos)
+                ? null
+                : _handleExitRequest,
           ),
           title: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
@@ -955,7 +970,7 @@ class _AdminCleaningPackageWizardScreenState
   }
 
   // ===========================================================================
-  // STEP 1: OFFER & CLEANING SCOPE
+  // STEP 1: OFFER, CLEANING SCOPE & OPTIONAL PHOTOS
   // ===========================================================================
 
   Widget _buildStep1Scope() {
@@ -1176,6 +1191,18 @@ class _AdminCleaningPackageWizardScreenState
                     }).toList(),
                   ),
           ),
+          const SizedBox(height: 16),
+          _sectionCard(
+            title: 'Фотографии пакета',
+            child: AdminPackagePhotosPicker(
+              photoUrls: _photos,
+              uploadingCount: _uploadingPhotoCount,
+              enabled: !_isSaving,
+              onFilesPicked: _handlePhotosPicked,
+              onRemoveAt: _removePhotoAt,
+              onMakeCover: _makePhotoCover,
+            ),
+          ),
         ],
       ),
     );
@@ -1307,8 +1334,6 @@ class _AdminCleaningPackageWizardScreenState
                   },
                 ),
                 const SizedBox(height: 14),
-
-                // Escrow split breakdown
                 Container(
                   padding: const EdgeInsets.all(14),
                   decoration: BoxDecoration(
@@ -1348,7 +1373,6 @@ class _AdminCleaningPackageWizardScreenState
                     ],
                   ),
                 ),
-
                 if (_savingsPercent >= 40) ...[
                   const SizedBox(height: 10),
                   Container(
@@ -1361,7 +1385,7 @@ class _AdminCleaningPackageWizardScreenState
                     child: Row(
                       children: [
                         const Icon(
-                          LucideIcons.triangle_alert,
+                          LucideIcons.triangle_exclamation_point,
                           size: 16,
                           color: Color(0xFFD97706),
                         ),
@@ -1383,8 +1407,6 @@ class _AdminCleaningPackageWizardScreenState
             ),
           ),
           const SizedBox(height: 16),
-
-          // Live Customer App Card Preview
           const Padding(
             padding: EdgeInsets.only(left: 4, bottom: 8),
             child: Text(
@@ -1419,6 +1441,54 @@ class _AdminCleaningPackageWizardScreenState
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
+                if (_photos.isNotEmpty) ...[
+                  Stack(
+                    children: [
+                      ClipRRect(
+                        borderRadius: BorderRadius.circular(12),
+                        child: AspectRatio(
+                          aspectRatio: 16 / 9,
+                          child: Image.network(
+                            _photos.first,
+                            fit: BoxFit.cover,
+                            cacheWidth: 800,
+                            errorBuilder: (_, __, ___) => const ColoredBox(
+                              color: Color(0xFFF1F5F9),
+                              child: Icon(
+                                LucideIcons.image,
+                                color: Color(0xFF94A3B8),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      if (_photos.length > 1)
+                        Positioned(
+                          right: 8,
+                          bottom: 8,
+                          child: Container(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 3,
+                            ),
+                            decoration: BoxDecoration(
+                              color: Colors.black.withValues(alpha: 0.65),
+                              borderRadius: BorderRadius.circular(999),
+                            ),
+                            child: Text(
+                              '+${_photos.length - 1} фото',
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontWeight: FontWeight.w700,
+                                color: Colors.white,
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 12),
+                ],
                 Row(
                   children: [
                     Container(
@@ -1772,6 +1842,8 @@ class _AdminCleaningPackageWizardScreenState
   // ===========================================================================
 
   Widget _buildPinnedBottomBar(double bottomInset) {
+    final bool actionsDisabled = _isSaving || _isUploadingPhotos;
+
     return Container(
       padding: EdgeInsets.fromLTRB(16, 12, 16, bottomInset + 12),
       decoration: BoxDecoration(
@@ -1789,7 +1861,7 @@ class _AdminCleaningPackageWizardScreenState
         children: [
           if (_currentStep > 0) ...[
             OutlinedButton(
-              onPressed: _isSaving ? null : _goPrevStep,
+              onPressed: actionsDisabled ? null : _goPrevStep,
               style: OutlinedButton.styleFrom(
                 minimumSize: const Size(92, 48),
                 shape: RoundedRectangleBorder(
@@ -1803,7 +1875,7 @@ class _AdminCleaningPackageWizardScreenState
           if (_currentStep < 2)
             Expanded(
               child: FilledButton.icon(
-                onPressed: _isSaving ? null : _goNextStep,
+                onPressed: actionsDisabled ? null : _goNextStep,
                 style: FilledButton.styleFrom(
                   backgroundColor: _inkPrimary,
                   minimumSize: const Size.fromHeight(48),
@@ -1811,17 +1883,26 @@ class _AdminCleaningPackageWizardScreenState
                     borderRadius: BorderRadius.circular(12),
                   ),
                 ),
-                icon: const Icon(LucideIcons.arrow_right, size: 17),
-                label: const Text(
-                  'Далее',
-                  style: TextStyle(fontWeight: FontWeight.w700),
+                icon: _isUploadingPhotos
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(
+                          strokeWidth: 2,
+                          color: Colors.white,
+                        ),
+                      )
+                    : const Icon(LucideIcons.arrow_right, size: 17),
+                label: Text(
+                  _isUploadingPhotos ? 'Загрузка фото...' : 'Далее',
+                  style: const TextStyle(fontWeight: FontWeight.w700),
                 ),
               ),
             )
           else ...[
             if (!_isEditing) ...[
               OutlinedButton(
-                onPressed: _isSaving
+                onPressed: actionsDisabled
                     ? null
                     : () => _submit(forceActiveState: false),
                 style: OutlinedButton.styleFrom(
@@ -1836,7 +1917,7 @@ class _AdminCleaningPackageWizardScreenState
             ],
             Expanded(
               child: FilledButton.icon(
-                onPressed: _isSaving ? null : () => _submit(),
+                onPressed: actionsDisabled ? null : () => _submit(),
                 style: FilledButton.styleFrom(
                   backgroundColor: const Color(0xFF059669),
                   minimumSize: const Size.fromHeight(48),
@@ -1937,6 +2018,141 @@ class _AdminCleaningPackageWizardScreenState
             fontFeatures: const [FontFeature.tabularFigures()],
             color: valueColor ?? const Color(0xFF14532D),
           ),
+        ),
+      ],
+    );
+  }
+}
+
+class _ScopeItemDialog extends StatefulWidget {
+  final AdminScopeItem? existing;
+  final int totalVisits;
+  final Set<String> existingCodes;
+  final String Function(String label) slugify;
+
+  const _ScopeItemDialog({
+    this.existing,
+    required this.totalVisits,
+    required this.existingCodes,
+    required this.slugify,
+  });
+
+  @override
+  State<_ScopeItemDialog> createState() => _ScopeItemDialogState();
+}
+
+class _ScopeItemDialogState extends State<_ScopeItemDialog> {
+  final _formKey = GlobalKey<FormState>();
+  late final TextEditingController _labelCtrl;
+  late final TextEditingController _visitsCtrl;
+
+  @override
+  void initState() {
+    super.initState();
+    _labelCtrl = TextEditingController(text: widget.existing?.label ?? '');
+    _visitsCtrl = TextEditingController(
+      text:
+          (widget.existing != null && widget.existing!.visitNumbers.isNotEmpty)
+          ? widget.existing!.visitNumbers.join(', ')
+          : '',
+    );
+  }
+
+  @override
+  void dispose() {
+    _labelCtrl.dispose();
+    _visitsCtrl.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    if (!_formKey.currentState!.validate()) return;
+    final label = _labelCtrl.text.trim();
+    final rawVisits = _visitsCtrl.text.trim();
+    final visitNums = rawVisits.isEmpty
+        ? <int>[]
+        : (rawVisits
+              .split(RegExp(r'[,\s]+'))
+              .where((s) => s.isNotEmpty)
+              .map(int.parse)
+              .toSet()
+              .toList()
+            ..sort());
+
+    var code = widget.existing?.code ?? widget.slugify(label);
+    if (widget.existingCodes.contains(code)) {
+      code = '${code}_${widget.existingCodes.length + 1}';
+    }
+
+    Navigator.of(context)
+        .pop(AdminScopeItem(code: code, label: label, visitNumbers: visitNums));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      backgroundColor: Colors.white,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(18)),
+      title: Text(
+        widget.existing == null
+            ? 'Добавить задачу в чек-лист'
+            : 'Изменить задачу',
+        style: const TextStyle(fontSize: 16.5, fontWeight: FontWeight.w800),
+      ),
+      content: Form(
+        key: _formKey,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            TextFormField(
+              controller: _labelCtrl,
+              autofocus: true,
+              decoration: const InputDecoration(
+                labelText: 'Название задачи *',
+                hintText: 'Например: Мытьё окон или уборка кухни',
+                border: OutlineInputBorder(),
+              ),
+              validator: (v) => (v == null || v.trim().length < 2)
+                  ? 'Минимум 2 символа'
+                  : null,
+            ),
+            const SizedBox(height: 12),
+            TextFormField(
+              controller: _visitsCtrl,
+              decoration: InputDecoration(
+                labelText: 'Визиты (пусто = каждый визит)',
+                hintText: 'Например: 1, 3 (из ${widget.totalVisits})',
+                border: const OutlineInputBorder(),
+              ),
+              validator: (v) {
+                final raw = (v ?? '').trim();
+                if (raw.isEmpty) return null;
+                final parts = raw
+                    .split(RegExp(r'[,\s]+'))
+                    .where((s) => s.isNotEmpty);
+                for (final p in parts) {
+                  final n = int.tryParse(p);
+                  if (n == null || n < 1 || n > 31) {
+                    return 'Укажите номера визитов от 1 до 31 через запятую';
+                  }
+                }
+                return null;
+              },
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Отмена'),
+        ),
+        FilledButton(
+          style: FilledButton.styleFrom(
+            backgroundColor: const Color(0xFF0F172A),
+          ),
+          onPressed: _save,
+          child: const Text('Сохранить'),
         ),
       ],
     );

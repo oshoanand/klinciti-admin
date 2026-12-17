@@ -3,9 +3,11 @@ import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 
+import '../../core/network/api_exceptions.dart';
 import '../../core/router/route_names.dart';
 import '../../core/utils/phone_formatter.dart';
 import '../../features/auth/providers/auth_provider.dart';
+import '../../features/cleaning_packages/providers/admin_cleaning_provider.dart';
 import '../../features/reviews/providers/admin_reviews_provider.dart';
 
 class ProfileDrawer extends ConsumerWidget {
@@ -58,6 +60,7 @@ class ProfileDrawer extends ConsumerWidget {
 
   Future<void> _confirmAndLogout(BuildContext context, WidgetRef ref) async {
     final authController = ref.read(authControllerProvider);
+    final messenger = ScaffoldMessenger.maybeOf(context);
 
     await showDialog<void>(
       context: context,
@@ -96,9 +99,27 @@ class ProfileDrawer extends ConsumerWidget {
                         ? null
                         : () async {
                             setDialogState(() => isLoggingOut = true);
-                            await authController.logout();
-                            if (ctx.mounted) {
-                              Navigator.of(ctx).pop();
+                            try {
+                              await authController.logout();
+                              if (ctx.mounted) {
+                                Navigator.of(ctx).pop();
+                              }
+                            } catch (e) {
+                              if (ctx.mounted) {
+                                setDialogState(() => isLoggingOut = false);
+                              }
+                              final msg = e is ApiException
+                                  ? e.message
+                                  : 'Не удалось завершить сессию. Попробуйте снова.';
+                              messenger
+                                ?..clearSnackBars()
+                                ..showSnackBar(
+                                  SnackBar(
+                                    content: Text(msg),
+                                    backgroundColor: const Color(0xFFDC2626),
+                                    behavior: SnackBarBehavior.floating,
+                                  ),
+                                );
                             }
                           },
                     child: isLoggingOut
@@ -125,14 +146,44 @@ class ProfileDrawer extends ConsumerWidget {
   Widget build(BuildContext context, WidgetRef ref) {
     final isAuthenticated = ref.watch(isAuthenticatedProvider);
     final user = ref.watch(currentUserProvider);
-    final role = ref.watch(currentAdminRoleProvider);
+    final role = ref.watch(currentAdminRoleProvider).trim().toUpperCase();
     final isAdmin = ref.watch(isSuperAdminProvider);
+    final canManagePackages = ref.watch(adminCanManagePackagesProvider);
     final isSupport = role == 'SUPPORT';
+    final canAccessOps = isAuthenticated && (isAdmin || isSupport);
 
-    final int reviewActionCount = (isAuthenticated && (isAdmin || isSupport))
+    final int reviewActionCount = canAccessOps
         ? ref.watch(
             adminReviewStatsProvider.select(
               (a) => a.valueOrNull?.actionRequiredCount ?? 0,
+            ),
+          )
+        : 0;
+
+    final int? activePackagesCount = (isAuthenticated && canManagePackages)
+        ? ref.watch(
+            adminCleaningPackagesProvider.select(
+              (a) => a.valueOrNull?.where((p) => p.isActive).length,
+            ),
+          )
+        : null;
+
+    final int rosterSlaAttentionCount = canAccessOps
+        ? ref.watch(
+            adminCleaningRostersProvider.select(
+              (a) =>
+                  a.valueOrNull
+                      ?.where((v) => v.isSlaUrgent || v.isDisputed)
+                      .length ??
+                  0,
+            ),
+          )
+        : 0;
+
+    final int disputedRostersCount = canAccessOps
+        ? ref.watch(
+            adminCleaningRostersProvider.select(
+              (a) => a.valueOrNull?.where((v) => v.isDisputed).length ?? 0,
             ),
           )
         : 0;
@@ -153,6 +204,41 @@ class ProfileDrawer extends ConsumerWidget {
     );
 
     const drawerRadius = BorderRadius.horizontal(right: Radius.circular(22));
+
+    final List<Widget> cleaningPackageItems = [
+      if (canManagePackages)
+        _MenuItem(
+          icon: LucideIcons.calendar_days,
+          iconColor: const Color(0xFF059669),
+          title: 'Пакеты уборки (Тарифы)',
+          subtitle: 'Недельные и месячные планы, скидки и чек-листы',
+          badgeText: activePackagesCount != null
+              ? '$activePackagesCount актив.'
+              : null,
+          badgeColor: const Color(0xFFDCFCE7),
+          badgeTextColor: const Color(0xFF15803D),
+          onTap: () => _closeAndPush(
+            context,
+            AppRoutes.cleaningPackagesTabPath(openRosters: false),
+          ),
+        ),
+      if (canManagePackages || isSupport)
+        _MenuItem(
+          icon: LucideIcons.clipboard_list,
+          iconColor: rosterSlaAttentionCount > 0
+              ? const Color(0xFFDC2626)
+              : const Color(0xFF0284C7),
+          title: 'Графики уборок и SLA',
+          subtitle: disputedRostersCount > 0
+              ? 'Открытых споров: $disputedRostersCount • Назначение мастеров'
+              : 'Назначение мастеров, замены и эскроу-выплаты',
+          badgeCount: rosterSlaAttentionCount,
+          onTap: () => _closeAndPush(
+            context,
+            AppRoutes.cleaningPackagesTabPath(openRosters: true),
+          ),
+        ),
+    ];
 
     final List<Widget> financeItems = [
       if (isAdmin || isSupport)
@@ -402,6 +488,11 @@ class ProfileDrawer extends ConsumerWidget {
                 padding: const EdgeInsets.fromLTRB(14, 16, 14, 16),
                 children: [
                   if (isAuthenticated) ...[
+                    if (cleaningPackageItems.isNotEmpty) ...[
+                      const _SectionHeader(title: 'Пакеты и графики'),
+                      _MenuCardGroup(children: cleaningPackageItems),
+                      const SizedBox(height: 18),
+                    ],
                     if (financeItems.isNotEmpty) ...[
                       const _SectionHeader(title: 'Финансы и платежи'),
                       _MenuCardGroup(children: financeItems),
@@ -544,6 +635,9 @@ class _MenuItem extends StatelessWidget {
   final String subtitle;
   final Color iconColor;
   final int badgeCount;
+  final String? badgeText;
+  final Color? badgeColor;
+  final Color? badgeTextColor;
   final VoidCallback onTap;
 
   const _MenuItem({
@@ -552,11 +646,28 @@ class _MenuItem extends StatelessWidget {
     required this.subtitle,
     this.iconColor = const Color(0xFF0F172A),
     this.badgeCount = 0,
+    this.badgeText,
+    this.badgeColor,
+    this.badgeTextColor,
     required this.onTap,
   });
 
   @override
   Widget build(BuildContext context) {
+    final String? resolvedBadge = badgeCount > 0
+        ? (badgeCount > 99 ? '99+' : '$badgeCount')
+        : (badgeText != null && badgeText!.trim().isNotEmpty
+              ? badgeText!.trim()
+              : null);
+
+    final Color resolvedBadgeBg = badgeCount > 0
+        ? const Color(0xFFDC2626)
+        : (badgeColor ?? const Color(0xFFF1F5F9));
+
+    final Color resolvedBadgeFg = badgeCount > 0
+        ? Colors.white
+        : (badgeTextColor ?? const Color(0xFF334155));
+
     return Material(
       color: Colors.transparent,
       child: InkWell(
@@ -603,21 +714,21 @@ class _MenuItem extends StatelessWidget {
                   ],
                 ),
               ),
-              if (badgeCount > 0) ...[
+              if (resolvedBadge != null) ...[
                 const SizedBox(width: 6),
                 Container(
                   padding: const EdgeInsets.symmetric(
                     horizontal: 8,
-                    vertical: 2,
+                    vertical: 2.5,
                   ),
                   decoration: BoxDecoration(
-                    color: const Color(0xFFDC2626),
+                    color: resolvedBadgeBg,
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: Text(
-                    badgeCount > 99 ? '99+' : '$badgeCount',
-                    style: const TextStyle(
-                      color: Colors.white,
+                    resolvedBadge,
+                    style: TextStyle(
+                      color: resolvedBadgeFg,
                       fontSize: 11,
                       fontWeight: FontWeight.bold,
                     ),

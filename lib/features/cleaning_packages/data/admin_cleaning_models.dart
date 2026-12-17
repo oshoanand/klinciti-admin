@@ -1,3 +1,6 @@
+import 'dart:convert';
+import 'dart:math' as math;
+
 typedef JsonMap = Map<String, dynamic>;
 
 int _asInt(dynamic value, {int fallback = 0}) {
@@ -12,6 +15,26 @@ int _asInt(dynamic value, {int fallback = 0}) {
 String? _asNonEmptyString(dynamic value) {
   final s = value?.toString().trim();
   return (s == null || s.isEmpty) ? null : s;
+}
+
+List<dynamic> _asList(dynamic raw) {
+  if (raw is List<dynamic>) return raw;
+  if (raw is String && raw.trim().isNotEmpty) {
+    try {
+      final decoded = jsonDecode(raw);
+      if (decoded is List<dynamic>) return decoded;
+    } catch (_) {
+      // Ignore malformed JSON string and fall back to empty list
+    }
+  }
+  return const <dynamic>[];
+}
+
+bool _isValidHttpUrl(String raw) {
+  final uri = Uri.tryParse(raw.trim());
+  return uri != null &&
+      (uri.scheme == 'https' || uri.scheme == 'http') &&
+      uri.host.isNotEmpty;
 }
 
 String _asIsoDate(dynamic value) {
@@ -30,18 +53,20 @@ String _asIsoDate(dynamic value) {
 }
 
 String formatRubKopeks(int kopeks) {
-  final rubles = kopeks / 100.0;
-  final isWhole = kopeks % 100 == 0;
+  final isNegative = kopeks < 0;
+  final absKopeks = kopeks.abs();
+  final rubles = absKopeks / 100.0;
+  final isWhole = absKopeks % 100 == 0;
   final formatted = isWhole
       ? rubles.round().toString()
       : rubles.toStringAsFixed(2);
-  // Thin space thousand separator for readability
   final parts = formatted.split('.');
   final intPart = parts[0].replaceAllMapped(
     RegExp(r'(\d{1,3})(?=(\d{3})+(?!\d))'),
     (m) => '${m[1]} ',
   );
-  return parts.length > 1 ? '$intPart.${parts[1]} ₽' : '$intPart ₽';
+  final sign = isNegative ? '−' : '';
+  return parts.length > 1 ? '$sign$intPart.${parts[1]} ₽' : '$sign$intPart ₽';
 }
 
 /// Lightweight DTO for dropdown pickers in Admin forms
@@ -76,9 +101,13 @@ class AdminWorkerOption {
 
   factory AdminWorkerOption.fromJson(JsonMap json) {
     final rawRating = json['rating'] ?? json['average_rating'];
-    final parsedRating = rawRating is num
+    final candidate = rawRating is num
         ? rawRating.toDouble()
-        : double.tryParse((rawRating ?? '').toString());
+        : double.tryParse((rawRating ?? '').toString().trim());
+    final parsedRating =
+        (candidate != null && candidate.isFinite && candidate >= 0)
+        ? candidate
+        : null;
 
     return AdminWorkerOption(
       id: _asNonEmptyString(json['id'] ?? json['user_id']) ?? '',
@@ -113,15 +142,14 @@ class AdminScopeItem {
   };
 
   factory AdminScopeItem.fromJson(JsonMap json) {
-    final rawVisits = json['visitNumbers'] ?? json['visit_numbers'];
-    final parsedVisits = rawVisits is List
-        ? rawVisits
-              .map((e) => _asInt(e))
-              .where((n) => n >= 1 && n <= 31)
-              .toSet()
-              .toList()
-        : <int>[];
-    parsedVisits.sort();
+    final rawVisits = _asList(json['visitNumbers'] ?? json['visit_numbers']);
+    final parsedVisits =
+        rawVisits
+            .map((e) => _asInt(e))
+            .where((n) => n >= 1 && n <= 31)
+            .toSet()
+            .toList()
+          ..sort();
 
     return AdminScopeItem(
       code: _asNonEmptyString(json['code']) ?? 'task',
@@ -132,6 +160,8 @@ class AdminScopeItem {
 }
 
 class AdminCleaningPackageModel {
+  static const int maxPhotos = 5;
+
   final String id;
   final String categoryId;
   final String categoryName;
@@ -146,6 +176,7 @@ class AdminCleaningPackageModel {
   final int discountedPriceKopeks;
   final int commissionBps;
   final List<AdminScopeItem> serviceScope;
+  final List<String> photos;
   final List<int> defaultWeekdays;
   final List<String> allowedTimeSlots;
   final int rescheduleCutoffHours;
@@ -175,6 +206,7 @@ class AdminCleaningPackageModel {
     required this.discountedPriceKopeks,
     required this.commissionBps,
     required this.serviceScope,
+    this.photos = const [],
     required this.defaultWeekdays,
     required this.allowedTimeSlots,
     required this.rescheduleCutoffHours,
@@ -190,18 +222,17 @@ class AdminCleaningPackageModel {
     this.totalOrdersCount = 0,
   });
 
-  int get savingsKopeks =>
-      (basePriceKopeks - discountedPriceKopeks).clamp(0, basePriceKopeks);
+  int get savingsKopeks => math.max(0, basePriceKopeks - discountedPriceKopeks);
 
   int get savingsPercent => basePriceKopeks > 0
-      ? ((savingsKopeks / basePriceKopeks) * 100).round()
+      ? ((savingsKopeks / basePriceKopeks) * 100).round().clamp(0, 100)
       : 0;
 
   int get totalCommissionKopeks =>
-      ((discountedPriceKopeks * commissionBps) / 10000).round();
+      ((discountedPriceKopeks * commissionBps.clamp(0, 5000)) / 10000).round();
 
   int get totalWorkerPoolKopeks =>
-      discountedPriceKopeks - totalCommissionKopeks;
+      math.max(0, discountedPriceKopeks - totalCommissionKopeks);
 
   int get perVisitCustomerKopeks =>
       totalVisits > 0 ? (discountedPriceKopeks / totalVisits).round() : 0;
@@ -210,15 +241,10 @@ class AdminCleaningPackageModel {
       totalVisits > 0 ? (totalWorkerPoolKopeks / totalVisits).round() : 0;
 
   factory AdminCleaningPackageModel.fromJson(JsonMap json) {
-    final rawScope = json['service_scope'] is List
-        ? json['service_scope'] as List<dynamic>
-        : const <dynamic>[];
-    final rawDays = json['default_weekdays'] is List
-        ? json['default_weekdays'] as List<dynamic>
-        : const <dynamic>[];
-    final rawSlots = json['allowed_time_slots'] is List
-        ? json['allowed_time_slots'] as List<dynamic>
-        : const <dynamic>[];
+    final rawScope = _asList(json['service_scope']);
+    final rawPhotos = _asList(json['photos']);
+    final rawDays = _asList(json['default_weekdays']);
+    final rawSlots = _asList(json['allowed_time_slots']);
 
     final weekdays =
         rawDays
@@ -231,7 +257,19 @@ class AdminCleaningPackageModel {
     final slots = rawSlots
         .map((e) => e.toString().trim())
         .where((s) => s.isNotEmpty)
+        .toSet()
         .toList();
+
+    final validPhotos = rawPhotos
+        .map((e) => e.toString().trim())
+        .where(_isValidHttpUrl)
+        .toSet()
+        .take(maxPhotos)
+        .toList();
+
+    final rawPeriod = (_asNonEmptyString(json['period_type']) ?? 'WEEKLY')
+        .toUpperCase();
+    final safePeriod = rawPeriod == 'MONTHLY' ? 'MONTHLY' : 'WEEKLY';
 
     return AdminCleaningPackageModel(
       id: _asNonEmptyString(json['id']) ?? '',
@@ -241,8 +279,7 @@ class AdminCleaningPackageModel {
       name: _asNonEmptyString(json['name']) ?? '',
       description: _asNonEmptyString(json['description']),
       badgeText: _asNonEmptyString(json['badge_text']),
-      periodType: (_asNonEmptyString(json['period_type']) ?? 'WEEKLY')
-          .toUpperCase(),
+      periodType: safePeriod,
       periodDays: _asInt(json['period_days'], fallback: 7),
       totalVisits: _asInt(json['total_visits'], fallback: 3),
       basePriceKopeks: _asInt(json['base_price_kopeks']),
@@ -252,6 +289,7 @@ class AdminCleaningPackageModel {
           .whereType()
           .map((m) => AdminScopeItem.fromJson(JsonMap.from(m)))
           .toList(),
+      photos: validPhotos,
       defaultWeekdays: weekdays.isNotEmpty ? weekdays : const [1, 3, 5],
       allowedTimeSlots: slots.isNotEmpty
           ? slots
@@ -266,9 +304,9 @@ class AdminCleaningPackageModel {
         json['sla_unassigned_alert_hours'],
         fallback: 24,
       ),
-      version: _asInt(json['version'], fallback: 1),
-      activeOrdersCount: _asInt(json['active_orders_count']),
-      totalOrdersCount: _asInt(json['total_orders_count']),
+      version: math.max(1, _asInt(json['version'], fallback: 1)),
+      activeOrdersCount: math.max(0, _asInt(json['active_orders_count'])),
+      totalOrdersCount: math.max(0, _asInt(json['total_orders_count'])),
       isFeatured: json['is_featured'] == true,
       isActive: json['is_active'] != false,
       sortOrder: _asInt(json['sort_order']),
@@ -280,6 +318,7 @@ class AdminCleaningPackageModel {
 
   AdminCleaningPackageModel copyWith({
     String? categoryName,
+    List<String>? photos,
     bool? isActive,
     bool? isFeatured,
     int? version,
@@ -302,6 +341,7 @@ class AdminCleaningPackageModel {
       discountedPriceKopeks: discountedPriceKopeks,
       commissionBps: commissionBps,
       serviceScope: serviceScope,
+      photos: photos ?? this.photos,
       defaultWeekdays: defaultWeekdays,
       allowedTimeSlots: allowedTimeSlots,
       rescheduleCutoffHours: rescheduleCutoffHours,
@@ -399,6 +439,8 @@ class AdminRosterVisitModel {
   bool get isPayoutActionable =>
       workerId != null &&
       workerId!.isNotEmpty &&
+      payoutStatus != 'PROCESSING' &&
+      payoutStatus != 'PAID_OUT' &&
       (status == 'AWAITING_APPROVAL' ||
           status == 'DISPUTED' ||
           (status == 'COMPLETED' &&
@@ -415,15 +457,13 @@ class AdminRosterVisitModel {
   }
 
   factory AdminRosterVisitModel.fromJson(JsonMap json) {
-    final rawChecklist = json['service_checklist'] is List
-        ? json['service_checklist'] as List<dynamic>
-        : const <dynamic>[];
+    final rawChecklist = _asList(json['service_checklist']);
 
     return AdminRosterVisitModel(
       id: _asNonEmptyString(json['id']) ?? '',
       cleaningOrderId: _asNonEmptyString(json['cleaning_order_id']) ?? '',
-      visitNumber: _asInt(json['visit_number'], fallback: 1),
-      totalVisits: _asInt(json['total_visits'], fallback: 1),
+      visitNumber: math.max(1, _asInt(json['visit_number'], fallback: 1)),
+      totalVisits: math.max(1, _asInt(json['total_visits'], fallback: 1)),
       packageName: _asNonEmptyString(json['package_name']) ?? 'Пакет уборки',
       periodType: (_asNonEmptyString(json['period_type']) ?? 'WEEKLY')
           .toUpperCase(),

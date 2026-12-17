@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_lucide/flutter_lucide.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -19,6 +21,8 @@ class _AdminAssignWorkerSheetState
     extends ConsumerState<AdminAssignWorkerSheet> {
   final _searchCtrl = TextEditingController();
   final _manualUuidCtrl = TextEditingController();
+  Timer? _searchDebounce;
+
   String _query = '';
   String? _selectedWorkerId;
   bool _applyToRemaining = true;
@@ -33,21 +37,33 @@ class _AdminAssignWorkerSheetState
 
   @override
   void dispose() {
+    _searchDebounce?.cancel();
     _searchCtrl.dispose();
     _manualUuidCtrl.dispose();
     super.dispose();
+  }
+
+  void _onSearchChanged(String raw) {
+    _searchDebounce?.cancel();
+    _searchDebounce = Timer(const Duration(milliseconds: 280), () {
+      if (!mounted) return;
+      setState(() => _query = raw.trim());
+    });
   }
 
   Future<void> _confirmAssign() async {
     if (_isSubmitting) return;
     final targetId = (_selectedWorkerId ?? _manualUuidCtrl.text).trim();
     if (targetId.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Выберите исполнителя или введите UUID'),
-          backgroundColor: Color(0xFFDC2626),
-        ),
-      );
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(
+          const SnackBar(
+            content: Text('Выберите исполнителя или введите UUID'),
+            backgroundColor: Color(0xFFDC2626),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
       return;
     }
 
@@ -63,12 +79,27 @@ class _AdminAssignWorkerSheetState
       if (mounted) Navigator.of(context).pop(msg);
     } on ApiException catch (e) {
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(e.message),
-            backgroundColor: const Color(0xFFDC2626),
-          ),
-        );
+        ScaffoldMessenger.of(context)
+          ..clearSnackBars()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(e.message),
+              backgroundColor: const Color(0xFFDC2626),
+              behavior: SnackBarBehavior.floating,
+            ),
+          );
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..clearSnackBars()
+          ..showSnackBar(
+            const SnackBar(
+              content: Text('Не удалось назначить мастера. Попробуйте позже.'),
+              backgroundColor: Color(0xFFDC2626),
+              behavior: SnackBarBehavior.floating,
+            ),
+          );
       }
     } finally {
       if (mounted) setState(() => _isSubmitting = false);
@@ -111,6 +142,7 @@ class _AdminAssignWorkerSheetState
               style: const TextStyle(
                 fontSize: 17.5,
                 fontWeight: FontWeight.w800,
+                color: Color(0xFF0F172A),
               ),
             ),
             const SizedBox(height: 4),
@@ -119,21 +151,30 @@ class _AdminAssignWorkerSheetState
               style: const TextStyle(fontSize: 12.5, color: Color(0xFF64748B)),
             ),
             const SizedBox(height: 12),
-
             TextField(
               controller: _searchCtrl,
               decoration: InputDecoration(
                 prefixIcon: const Icon(LucideIcons.search, size: 18),
+                suffixIcon: _searchCtrl.text.isNotEmpty
+                    ? IconButton(
+                        tooltip: 'Очистить',
+                        icon: const Icon(LucideIcons.x, size: 16),
+                        onPressed: () {
+                          _searchCtrl.clear();
+                          _searchDebounce?.cancel();
+                          setState(() => _query = '');
+                        },
+                      )
+                    : null,
                 hintText: 'Поиск активного мастера по имени или телефону...',
                 border: OutlineInputBorder(
                   borderRadius: BorderRadius.circular(12),
                 ),
                 isDense: true,
               ),
-              onChanged: (val) => setState(() => _query = val.trim()),
+              onChanged: _onSearchChanged,
             ),
             const SizedBox(height: 10),
-
             ConstrainedBox(
               constraints: const BoxConstraints(maxHeight: 220),
               child: workersAsync.when(
@@ -143,7 +184,15 @@ class _AdminAssignWorkerSheetState
                     child: CircularProgressIndicator(strokeWidth: 2),
                   ),
                 ),
-                error: (_, __) => const SizedBox.shrink(),
+                error: (_, __) => TextField(
+                  controller: _manualUuidCtrl,
+                  decoration: const InputDecoration(
+                    labelText: 'UUID активного мастера *',
+                    hintText: 'Вставьте UUID исполнителя',
+                    border: OutlineInputBorder(),
+                  ),
+                  onChanged: (val) => _selectedWorkerId = val.trim(),
+                ),
                 data: (workers) {
                   if (workers.isEmpty) {
                     return TextField(
@@ -204,19 +253,18 @@ class _AdminAssignWorkerSheetState
                 },
               ),
             ),
-
             CheckboxListTile(
               contentPadding: EdgeInsets.zero,
               value: _applyToRemaining,
-              onChanged: (val) =>
-                  setState(() => _applyToRemaining = val ?? false),
+              onChanged: _isSubmitting
+                  ? null
+                  : (val) => setState(() => _applyToRemaining = val ?? false),
               title: const Text(
                 'Назначить на все оставшиеся визиты этого пакета',
                 style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
               ),
             ),
             const SizedBox(height: 8),
-
             SizedBox(
               height: 48,
               child: FilledButton.icon(
